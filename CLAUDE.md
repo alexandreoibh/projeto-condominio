@@ -85,6 +85,7 @@ Detalhes em `docs/seguranca/relatorio-auditoria-2026-11-23.md`.
 - **Perfis:** autorização SEMPRE por id numérico (`req.IdPerfil`), via `src/helpers/permissoes.js` (`ehGestor`, `ehAdmin`, `ehSuperAdmin`, `escopoCondominio`, `exigirGestor`, `exigirSuperAdmin`, `exigirPerfis`, `podeAtribuirPerfil`). Nunca use `req.nomePerfil`/`tipo`, que vêm de coluna editável.
 - **Super-admin (pós-incidente 24/11/2026):** perfil 1 **não** é mais global. Só ids em `SUPERADMIN_USER_IDS` atuam entre condomínios, criam Admin e mexem em config global (menu, tipos de dashboard, WhatsApp, criar condomínio, Telegram). Os demais Admins ficam no condomínio do token. Para "Admin override", use `permissoes.escopoCondominio(req, idInformado)`.
 - **JWT de sessão só em header** (`Authorization`, `x-access-token`, `token`) e com claim `tv` obrigatório. `?token=` só vale para token de imagem.
+- **Força bruta no login:** `src/helpers/loginBruteForce.js` sobre `"condominio-bh".tb_login_tentativa` (migration `20261129000001`). Os limites são 3 por usuário+IP, 20 por IP e 15 por conta, todos com bloqueio de 15 min que não é renovado. A contagem zera após 15 min sem tentativas (janela por inatividade). A retenção é de 1 h, com limpeza oportunista. A tentativa é reservada antes de consultar o usuário e devolvida quando é negada ou quando o login dá certo. A resposta é 429 `LOGIN_RATE_LIMITED` com `Retry-After`; indisponível, 503 `LOGIN_UNAVAILABLE`.
 - **Login só bcrypt:** senha em texto puro, `NULL` ou marcador nunca autenticam. Para forçar a redefinição, use um bcrypt aleatório (ver `src/database/sql/incidente-2026-11-revogacao-e-reset.sql`).
 - **Blob:** buscas com token usam `validarUrlBlobDoCondominio` + `buscarBlobPrivado` (`redirect: 'error'`) + `enviarArquivoBlob` (Content-Type fixo). Os proxies de imagem exigem `area`. Caminhos de imagem vindos do body passam por `_erroCaminhoImagemBody`.
 - **Reautenticação:** `exigirSenhaAtual(contexto)` (`src/helpers/reautenticacao.js`) nas rotas de credencial bancária.
@@ -93,7 +94,7 @@ Detalhes em `docs/seguranca/relatorio-auditoria-2026-11-23.md`.
 - **Recuperação de senha:** código por e-mail → reset token opaco (só o sha256 em `tb_recovery_tokens.reset_token_hash`, uso único, 15 min) → `/api/auth/recovery/reset`. Nenhum endpoint devolve token sem o código. `invite_token` não altera senha, e-mail, CPF, perfil ou status.
   - Desde 25/11/2026 o backend é a única autoridade do rate limit (`src/helpers/rateLimit.js` sobre `"condominio-bh".tb_rate_limit`, migration `20261125000001`). Ele é atômico e falha fechado (503).
   - Os limites ficam em `CondominioController.LIMITES_RECUPERACAO`.
-  - O IP vem de `src/helpers/ipRecuperacao.js`: o proxy PHP exige `X-Proxy-Key` = `PROXY_SHARED_SECRET`, e chamadas diretas ignoram `X-Client-IP`. O `ipCliente.js` do login não foi alterado.
+  - O IP vem de `src/helpers/ipRecuperacao.js`: o proxy PHP exige `X-Proxy-Key` = `PROXY_SHARED_SECRET`, e chamadas diretas ignoram `X-Client-IP`. Desde 29/11/2026, o login usa a mesma regra e o `ipCliente.js` (log e auditoria) também exige a chave.
   - A criptografia está em `src/helpers/recuperacaoCripto.js` (`RECOVERY_CODE_SECRET`): o código é guardado como HMAC `h1:nonce:mac`, o `user_id` devolvido ao app é opaco (`rh1.`, AES-GCM, 15 min) e a nova senha exige no mínimo 15 caracteres e no máximo 72 bytes.
   - Contrato: `docs/seguranca/contrato-recuperacao-senha-php.md`.
   - Teste de concorrência real: `TEST_PG_URL=<postgres local descartável> npx jest --runInBand tests/pg` (em série: os arquivos recriam o mesmo schema).
@@ -273,7 +274,7 @@ Três Maps no `CondominioController` sobrevivem apenas enquanto o processo estiv
 | `USER_SQL_POSTGRE` | Usuário PostgreSQL |
 | `PASSWORD_SQL_POSTGRE` | Senha PostgreSQL |
 | `DATABASE_POSTGRE` | Nome do banco |
-| `TRUSTED_PROXY_IPS` | Opcional. IPs (separados por vírgula) de proxies confiáveis, como o servidor do PHP quando chama a Vercel. Loopback (`127.0.0.1`/`::1`) já é confiável. Só deles o login aceita o IP do cliente (`X-Client-IP`/`body.ip`) para o rate limit por IP e o log |
+| `TRUSTED_PROXY_IPS` | Opcional. IPs (separados por vírgula) de proxies confiáveis, como o servidor do PHP quando chama a Vercel. Loopback só conta fora de produção. O IP do cliente (`X-Client-IP`/`body.ip`) só é aceito deles **e** com `X-Proxy-Key` = `PROXY_SHARED_SECRET`. Sem a chave, o login responde 401 `PROXY_NAO_AUTENTICADO` |
 | `DB_SSL_CA` | Opcional. PEM do CA do servidor PostgreSQL (texto, `\n` escapado ou base64). SSL é sempre ligado com `rejectUnauthorized: true`; sem CA, o certificado precisa ser de CA pública |
 | `DB_SSL_SERVERNAME` | Opcional. Nome no certificado, quando difere de `DB_HOST_SQL_POSTGRE` |
 | `DB_SSL_REJECT_UNAUTHORIZED` | `false` desliga a verificação do certificado (emergência; gera `console.warn`). Não existe opção para desligar o SSL |

@@ -14,7 +14,32 @@
 - **`X-Client-IP` ausente ou inválido:** `400 { code: "CLIENT_IP_INVALIDO" }`.
 - **`PROXY_SHARED_SECRET` não configurado:** `503`.
 - **Chamadas diretas (app ou qualquer outro cliente):** `X-Client-IP`, `X-IP` e `body.ip` são **ignorados**, e vale o IP real observado pela Vercel.
-- **Login e demais rotas:** não mudaram nesta etapa e continuam aceitando o proxy como antes.
+- **Login (desde 29/11/2026):** segue a mesma regra. Veja "Login: proxy autenticado e força bruta" abaixo.
+
+## Login: proxy autenticado e força bruta (29/11/2026)
+
+`POST /api/login` chamado pelo PHP **precisa** enviar `X-Proxy-Key` e `X-Client-IP`, como na recuperação.
+
+| Situação | Resposta |
+|---|---|
+| Origem em `TRUSTED_PROXY_IPS` sem `X-Proxy-Key` ou com chave errada | `401 { check:false, code:"PROXY_NAO_AUTENTICADO" }` |
+| Chave certa, `X-Client-IP` ausente ou inválido | `400 { code:"CLIENT_IP_INVALIDO" }` |
+| `PROXY_SHARED_SECRET` não configurado na Vercel | `503 { code:"PROXY_NAO_CONFIGURADO" }` |
+| Excesso de tentativas | `429` + header `Retry-After: <s>` + `{ check:false, code:"LOGIN_RATE_LIMITED", message, retryAfter:<s inteiro> }` |
+| Controle de tentativas indisponível | `503 { check:false, code:"LOGIN_UNAVAILABLE" }` |
+| Senha errada abaixo do limite, sucesso, 422 | inalterados |
+
+- **Limites:** 3 tentativas por usuário+IP, 20 por IP e 15 por conta (de qualquer IP). Cada um bloqueia por 15 min; o bloqueio não é renovado e a 3ª senha errada já responde 429. A contagem só zera depois de 15 min **sem tentativas** naquela chave (janela por inatividade) ou ao fim do bloqueio. Registros inativos há mais de 1 h são apagados automaticamente.
+- **Configuração obrigatória:** `TRUSTED_PROXY_IPS` com o IP do servidor PHP e `PROXY_SHARED_SECRET` igual nos dois lados, com **no mínimo 32 caracteres** (mais curto conta como não configurado: login e recuperação via proxy respondem 503). São as mesmas variáveis da recuperação. Sem elas, todos os moradores que entram pelo PHP dividem o limite de 20 por IP.
+- **Não coloque outro proxy na frente da Vercel** (por exemplo, Cloudflare com proxy ativo). Nesse caso o `X-Forwarded-For` passa a ser o IP desse proxy, não o do morador.
+- **Chamada direta (app):** `X-Client-IP`, `X-IP`, `body.ip` e `X-Proxy-Key` são ignorados. Vale o IP gravado pela borda da Vercel.
+- **PHP:** `X-Client-IP` = `$_SERVER['REMOTE_ADDR']`. Nunca repassar `X-Forwarded-For`/`X-Client-IP` do navegador. Mostrar a espera usando `retryAfter`.
+- **Ordem de publicação:**
+  1. o PHP passa a enviar os headers no login (o backend atual ignora, então é inofensivo);
+  2. rodar `20261129000001-tb-login-tentativa.sql` no Neon;
+  3. deploy do backend.
+
+  Sem o passo 1, o login via PHP responde 401.
 
 ## Endpoints
 

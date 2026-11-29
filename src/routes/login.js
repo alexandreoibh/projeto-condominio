@@ -5,6 +5,7 @@ const { errosValidacaoSemValor } = require('../helpers/entradaSegura');
 const LoginController = require('../controllers/loginController');
 const validate = require('../helpers/validate');
 const auth = require('../helpers/auth');
+const { responderBloqueado, responderOrigemInvalida } = require('../helpers/loginBruteForce');
 
 const login = new LoginController();
 
@@ -21,8 +22,9 @@ const validarLogin = async (req, res, next) => {
     if (erros.isEmpty()) return next();
     try {
         const limite = await login.registrarEntradaInvalida(req);
+        if (limite.origemInvalida) return responderOrigemInvalida(res, limite.origemInvalida);
         if (limite.bloqueado && !limite.erro) {
-            return res.status(429).send({ check: false, message: 'Muitas tentativas de login. Aguarde alguns minutos e tente novamente.' });
+            return responderBloqueado(res, limite.retryAfter);
         }
     } catch (erro) {
         console.error('[login] Falha ao registrar entrada inválida:', erro?.message);

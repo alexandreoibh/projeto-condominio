@@ -9,11 +9,13 @@ const app = require('../src/app');
 const fakeDb = require('./helpers/fakeDb');
 const { fingerprint } = require('../src/helpers/logSeguro');
 
-const { on, callsMatching } = fakeDb._fake;
+const { on, callsMatching, bloquearLogin } = fakeDb._fake;
 const consultasAutenticacao = () => callsMatching(/FROM "condominio-bh"\."tb-usuarios" tu/);
 const logsAcesso = () => callsMatching(/INSERT INTO "condominio-bh"\.tb_sgw_log_acesso/);
 const IP = '203.0.113.20';
-const enviar = (corpo) => request(app).post('/api/login').set('X-Client-IP', IP).send(corpo);
+// Proxy autenticado (loopback em teste + X-Proxy-Key) informando o IP do cliente.
+const enviar = (corpo) => request(app).post('/api/login')
+  .set('X-Proxy-Key', process.env.PROXY_SHARED_SECRET).set('X-Client-IP', IP).send(corpo);
 
 describe('Entradas inválidas → 422 antes da autenticação', () => {
   test.each([
@@ -72,9 +74,11 @@ describe('Formatos legítimos continuam aceitos', () => {
 
 describe('Rate limit também para entradas inválidas', () => {
   test('IP já bloqueado recebe 429 mesmo com entrada inválida', async () => {
-    on(/FROM "condominio-bh"\.tb_sgw_log_acesso\s+WHERE acao = 'LOGIN'/, () => [{ falhas_login: 0, falhas_ip: 99 }]);
+    bloquearLogin((c) => c === `lbf:ip:${IP}`);
     const res = await enviar({ login: "x'--@x.com", password: 'x' });
     expect(res.status).toBe(429);
+    expect(res.body.code).toBe('LOGIN_RATE_LIMITED');
+    expect(res.headers['retry-after']).toBe('600');
     expect(consultasAutenticacao()).toHaveLength(0);
   });
 

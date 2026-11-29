@@ -13,9 +13,8 @@
 // - Qualquer outra origem (app, chamada direta à Vercel): X-Client-IP,
 //   X-IP e body.ip são ignorados; vale o IP observado (trust proxy da Vercel).
 
-const crypto = require('crypto');
 const net = require('net');
-const { ipObservado } = require('./ipCliente');
+const { ipObservado, chaveProxyConfere, segredoProxy } = require('./ipCliente');
 
 const LOOPBACK = new Set(['127.0.0.1', '::1']);
 
@@ -30,12 +29,6 @@ function _proxiesConfiaveis() {
   );
 }
 
-function _chaveConfere(recebida, esperada) {
-  const a = crypto.createHash('sha256').update(String(recebida || '')).digest();
-  const b = crypto.createHash('sha256').update(String(esperada || '')).digest();
-  return crypto.timingSafeEqual(a, b) && String(recebida || '').length > 0;
-}
-
 // Retorna { ok: true, ip, viaProxy } ou { ok: false, status, code, message }.
 function resolverIpRecuperacao(req) {
   const observado = _normalizar(ipObservado(req));
@@ -44,11 +37,11 @@ function resolverIpRecuperacao(req) {
   const ehLoopbackDev = LOOPBACK.has(observado) && process.env.NODE_ENV !== 'production' && Boolean(chaveRecebida);
 
   if (ehProxy || ehLoopbackDev) {
-    const segredo = process.env.PROXY_SHARED_SECRET;
-    if (!segredo) {
+    // Ausente ou com menos de 32 caracteres: não configurado (fail closed).
+    if (!segredoProxy()) {
       return { ok: false, status: 503, code: 'PROXY_NAO_CONFIGURADO', message: 'Serviço temporariamente indisponível.' };
     }
-    if (!_chaveConfere(chaveRecebida, segredo)) {
+    if (!chaveProxyConfere(chaveRecebida)) {
       return { ok: false, status: 401, code: 'proxy_nao_autenticado', message: 'Requisição de proxy não autenticada.' };
     }
     const informado = _normalizar(req?.headers?.['x-client-ip']);

@@ -11,6 +11,7 @@ const { getJwtSecret } = require("../helpers/segredos");
 const { lerTokenVersion, incrementarTokenVersion } = require("../helpers/sessao");
 const { valorParaLog, idRequisicao } = require("../helpers/logSeguro");
 const rateLimit = require("../helpers/rateLimit");
+const bruteForce = require("../helpers/loginBruteForce");
 
 // Login gravado em tb_sgw_log_acesso só se tiver formato de e-mail/CPF/usuário;
 // fora disso vai um fingerprint (ver helpers/logSeguro.js).
@@ -20,10 +21,9 @@ const CHARSET_LOGIN_LOG = /^[A-Za-z0-9._%+\-@]{1,255}$/;
 // não existe (evita enumeração de usuários por timing).
 const DUMMY_BCRYPT_HASH = bcrypt.hashSync("dummy-password-for-timing", 10);
 
-// Rate limit persistente (serverless: memória não é compartilhada entre
-// instâncias). Contado em tb_sgw_log_acesso.
+// Força bruta: helpers/loginBruteForce.js (tb_login_tentativa). Estes dois
+// valores só limitam a GRAVAÇÃO de falhas no log durante ataque.
 const LOGIN_RATE_WINDOW_MINUTES = 15;
-const LOGIN_MAX_FALHAS_POR_LOGIN = 10;
 const LOGIN_MAX_FALHAS_POR_IP = 30;
 
 class Login {
@@ -67,58 +67,6 @@ class Login {
 
   _ehHashBcrypt(passwordHash) {
     return /^\$2[aby]\$\d{2}\$/.test(String(passwordHash || ""));
-  }
-
-  // Rate limit persistente, contado em tb_sgw_log_acesso. A identidade é
-  // normalizada: com o usuário resolvido, conta as falhas pelo id_usuario
-  // (e-mail e CPF do mesmo usuário somam juntos — antes, tentar pelo CPF
-  // não contava nas falhas gravadas com o e-mail). Retorna
-  // { bloqueado, erro }: se a consulta falhar, o login é recusado (fail closed).
-  async _excedeuLimiteFalhas(req, login, idUsuario = null) {
-    try {
-      const { ip } = ipEfetivo(req);
-      const idRef = Number.isInteger(idUsuario) ? idUsuario : 0;
-      const rows = await postgres.query(
-        `SELECT
-            SUM(CASE WHEN (:id_usuario > 0 AND id_usuario = :id_usuario)
-                       OR lower(email_informado) = :login THEN 1 ELSE 0 END) AS falhas_login,
-            SUM(CASE WHEN ip = :ip THEN 1 ELSE 0 END) AS falhas_ip
-           FROM "condominio-bh".tb_sgw_log_acesso
-          WHERE acao = 'LOGIN'
-            AND sucesso = false
-            AND data_evento > now() - CAST(:janela AS interval)
-            AND ((:id_usuario > 0 AND id_usuario = :id_usuario)
-                 OR lower(email_informado) = :login OR ip = :ip)`,
-        {
-          replacements: {
-            // Mesmo identificador gravado no log (fingerprint para login malformado).
-            login: String(this._identificadorLoginLog(login) || "").toLowerCase(),
-            id_usuario: idRef,
-            ip,
-            janela: `${LOGIN_RATE_WINDOW_MINUTES} minutes`
-          },
-          type: QueryTypes.SELECT
-        }
-      );
-      const row = rows && rows[0] ? rows[0] : {};
-      const falhasLogin = Number.parseInt(row.falhas_login, 10) || 0;
-      let falhasIp = ip ? Number.parseInt(row.falhas_ip, 10) || 0 : 0;
-      // Sem IP efetivo (proxy confiável que não informou o cliente): todas essas
-      // requisições dividem um balde persistente (tb_rate_limit), por tentativa,
-      // chaveado pelo IP do proxy observado — nunca por header do cliente.
-      if (!ip) {
-        const reserva = await rateLimit.consumir(
-          `login-${this._chaveLimiteIp(req)}`,
-          LOGIN_MAX_FALHAS_POR_IP,
-          LOGIN_RATE_WINDOW_MINUTES * 60
-        );
-        if (!reserva.permitido) falhasIp = LOGIN_MAX_FALHAS_POR_IP;
-      }
-      return { bloqueado: falhasLogin >= LOGIN_MAX_FALHAS_POR_LOGIN || falhasIp >= LOGIN_MAX_FALHAS_POR_IP, erro: false };
-    } catch (error) {
-      console.error("[login] Falha ao consultar rate limit (login recusado):", error?.message);
-      return { bloqueado: true, erro: true };
-    }
   }
 
   // IP observado pelo servidor. Com app.set("trust proxy", 1), req.ip vem do
@@ -221,20 +169,48 @@ class Login {
     }
   }
 
-  // Validação do /api/login falhou (422): a tentativa conta no rate limit
-  // (vira uma falha de LOGIN no log, com fingerprint) e IP já bloqueado
-  // recebe 429. Nunca chega à consulta de autenticação.
+  // Validação do /api/login falhou (422): a tentativa conta no limite por IP
+  // (nunca devolvida) e IP já bloqueado recebe 429. Nunca chega à consulta de
+  // autenticação. Retorna { bloqueado, erro, retryAfter }.
   async registrarEntradaInvalida(req) {
-    const login = typeof req.body?.login === "string" ? req.body.login.trim().toLowerCase() : req.body?.login;
-    const limite = await this._excedeuLimiteFalhas(req, typeof login === "string" ? login : JSON.stringify(login ?? null));
+    const login = typeof req.body?.login === "string" ? req.body.login.trim().toLowerCase() : null;
+    const origem = bruteForce.resolverOrigem(req);
+    if (!origem.ok) {
+      await this._registrarOrigemInvalida(req, login, origem);
+      return { bloqueado: false, erro: false, retryAfter: null, origemInvalida: origem };
+    }
+    let limite;
+    try {
+      const reserva = await bruteForce.reservar([bruteForce.dimensaoIp(origem)]);
+      limite = {
+        bloqueado: !reserva.permitido || reserva.bloqueouAgora,
+        erro: false,
+        retryAfter: reserva.retryAfter || reserva.retryAfterBloqueio
+      };
+    } catch (error) {
+      console.error("[login] Controle de tentativas indisponível (entrada inválida):", error?.message);
+      limite = { bloqueado: true, erro: true, retryAfter: null };
+    }
     if (await this._podeGravarFalha(req, "invalido")) {
       await this._registrarLogAcesso(req, {
-        emailInformado: typeof login === "string" ? login : null,
+        emailInformado: login,
         sucesso: false,
         mensagem: "Entrada inválida no login."
       });
     }
     return limite;
+  }
+
+  // Proxy sem X-Proxy-Key válida, sem X-Client-IP ou sem segredo configurado.
+  async _registrarOrigemInvalida(req, login, origem) {
+    console.warn(`[login] Origem de proxy recusada (${origem.code}).`);
+    if (await this._podeGravarFalha(req, "origem")) {
+      await this._registrarLogAcesso(req, {
+        emailInformado: login,
+        sucesso: false,
+        mensagem: `Origem de proxy recusada (${origem.code}).`
+      });
+    }
   }
 
   _identificadorLoginLog(login) {
@@ -425,6 +401,40 @@ class Login {
         });
       }
 
+      // Origem autenticada (proxy PHP com X-Proxy-Key) ou IP observado.
+      const origem = bruteForce.resolverOrigem(req);
+      if (!origem.ok) {
+        await this._registrarOrigemInvalida(req, login, origem);
+        return bruteForce.responderOrigemInvalida(res, origem);
+      }
+
+      // Reserva a tentativa ANTES de consultar o usuário e de rodar o bcrypt:
+      // atômica entre instâncias e igual para usuário existente ou não.
+      let reserva;
+      try {
+        reserva = await bruteForce.reservar(bruteForce.dimensoesLogin(origem, login));
+      } catch (error) {
+        console.error("[login] Controle de tentativas indisponível (login recusado):", error?.message);
+        await this._registrarLogAcesso(req, {
+          emailInformado: login,
+          sucesso: false,
+          mensagem: "Rate limit indisponível; login recusado."
+        });
+        return bruteForce.responderIndisponivel(res);
+      }
+      if (!reserva.permitido) {
+        if (await this._podeGravarFalha(req, "bloqueado")) {
+          await this._registrarLogAcesso(req, {
+            emailInformado: login,
+            sucesso: false,
+            mensagem: "Bloqueado por excesso de tentativas."
+          });
+        }
+        return bruteForce.responderBloqueado(res, reserva.retryAfter);
+      }
+      // Limpeza limitada e aguardada aqui (sem trabalho após a resposta).
+      await bruteForce.limparOportunista();
+
       const user = await postgres.query(
         `SELECT
             tu.id,
@@ -475,29 +485,6 @@ class Login {
 
       const result = user && user.length > 0 ? user[0] : null;
 
-      const limite = await this._excedeuLimiteFalhas(req, login, result ? Number.parseInt(result.id, 10) : null);
-      if (limite.bloqueado) {
-        if (limite.erro || (await this._podeGravarFalha(req, "bloqueado"))) {
-          await this._registrarLogAcesso(req, {
-            idUsuario: result ? result.id : null,
-            idCondominio: result ? Number.parseInt(result.id_condominio, 10) || null : null,
-            emailInformado: login,
-            sucesso: false,
-            mensagem: limite.erro ? "Rate limit indisponível; login recusado." : "Bloqueado por excesso de tentativas."
-          });
-        }
-        if (limite.erro) {
-          return res.status(503).send({
-            check: false,
-            message: "Não foi possível validar o login agora. Tente novamente em instantes."
-          });
-        }
-        return res.status(429).send({
-          check: false,
-          message: "Muitas tentativas de login. Aguarde alguns minutos e tente novamente."
-        });
-      }
-
       if (!result) {
         await bcrypt.compare(password, DUMMY_BCRYPT_HASH);
         await this._registrarLogAcesso(req, {
@@ -508,6 +495,7 @@ class Login {
           mensagem: "Usuário não encontrado ou inativo."
         });
 
+        if (reserva.bloqueouAgora) return bruteForce.responderBloqueado(res, reserva.retryAfterBloqueio);
         return res.send({
           check: false,
           message: "Usuário ou senha inválidos."
@@ -525,10 +513,19 @@ class Login {
           mensagem: "Senha inválida."
         });
 
+        if (reserva.bloqueouAgora) return bruteForce.responderBloqueado(res, reserva.retryAfterBloqueio);
         return res.send({
           check: false,
           message: "Usuário ou senha inválidos."
         });
+      }
+
+      // Zera só usuário+IP; limites por IP/conta continuam valendo. Falha aqui
+      // não impede o login (a senha já foi validada) e não abre brecha.
+      try {
+        await bruteForce.sucesso(reserva);
+      } catch (error) {
+        console.error("[login] Falha ao limpar tentativas após sucesso:", error?.message);
       }
 
       const tokenVersion = await lerTokenVersion(result.id);

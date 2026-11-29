@@ -8,7 +8,7 @@ const fakeDb = require('./helpers/fakeDb');
 const { signImageAccessToken } = require('../src/helpers/auth');
 const { sessao, convite, PERFIL } = require('./helpers/tokens');
 
-const { on, callsMatching } = fakeDb._fake;
+const { on, callsMatching, bloquearLogin } = fakeDb._fake;
 const ROTA = '/api/condominio/perfis';
 
 beforeEach(() => {
@@ -84,11 +84,10 @@ describe('Middleware auth (JWT de sessão)', () => {
 
 describe('Login', () => {
   const SQL_LOGIN = /tu\.senha_hash,[\s\S]*FROM "condominio-bh"\."tb-usuarios" tu/;
-  const SQL_RATE = /FROM "condominio-bh"\.tb_sgw_log_acesso\s+WHERE acao = 'LOGIN'/;
+  const SQL_TENT = /INSERT INTO "condominio-bh"\.tb_login_tentativa/;
 
   test('mesma mensagem para usuário inexistente e senha errada', async () => {
     const hash = await bcrypt.hash('certa', 4);
-    on(SQL_RATE, () => [{ falhas_login: 0, falhas_ip: 0 }]);
     on(SQL_LOGIN, (r) => (r.loginEmail === 'existe@teste.local'
       ? [{ id: 10, id_condominio: 1, email: 'existe@teste.local', senha_hash: hash, status: 'ativo', tipo_perfil_id: 2 }]
       : []));
@@ -99,34 +98,39 @@ describe('Login', () => {
     expect(senhaErrada.body.check).toBe(false);
   });
 
-  test('bloqueia após excesso de falhas (rate limit persistente) → 429, sem conferir a senha', async () => {
+  test('bloqueia após excesso de falhas (controle persistente) → 429, sem consultar usuário nem conferir a senha', async () => {
     const hash = await bcrypt.hash('certa', 4);
-    on(SQL_RATE, () => [{ falhas_login: 10, falhas_ip: 0 }]);
+    bloquearLogin((c) => c.startsWith('lbf:ui:'));
     on(SQL_LOGIN, () => [{ id: 10, id_condominio: 1, email: 'existe@teste.local', senha_hash: hash, status: 'ativo', tipo_perfil_id: 2 }]);
     const res = await request(app).post('/api/login').send({ login: 'existe@teste.local', password: 'certa' });
     expect(res.status).toBe(429);
     expect(res.body.token).toBeUndefined();
+    expect(callsMatching(SQL_LOGIN)).toHaveLength(0);
   });
 
-  test('rate limit por identidade normalizada: falhas contam pelo id_usuario (CPF e e-mail somam)', async () => {
-    on(SQL_RATE, (r) => [{ falhas_login: r.id_usuario === 10 ? 10 : 0, falhas_ip: 0 }]);
-    on(SQL_LOGIN, () => [{ id: 10, id_condominio: 1, email: 'existe@teste.local', cpf: '52998224725', senha_hash: '$2a$04$x', status: 'ativo', tipo_perfil_id: 2 }]);
-    const res = await request(app).post('/api/login').send({ login: '529.982.247-25', password: 'x' });
-    expect(res.status).toBe(429);
-    expect(callsMatching(SQL_RATE)[0].replacements.id_usuario).toBe(10);
+  test('identificador normalizado: CPF com/sem pontuação e e-mail em maiúsculas caem na mesma chave', async () => {
+    on(SQL_LOGIN, () => []);
+    await request(app).post('/api/login').send({ login: '529.982.247-25', password: 'x' });
+    await request(app).post('/api/login').send({ login: '52998224725', password: 'x' });
+    await request(app).post('/api/login').send({ login: ' Existe@Teste.LOCAL ', password: 'x' });
+    await request(app).post('/api/login').send({ login: 'existe@teste.local', password: 'x' });
+    const contas = callsMatching(SQL_TENT).map((c) => c.replacements.chave_c);
+    expect(contas[0]).toBe(contas[1]);
+    expect(contas[2]).toBe(contas[3]);
+    expect(contas[0]).not.toBe(contas[2]);
   });
 
-  test('falha ao consultar o rate limit recusa o login (fail closed) → 503', async () => {
+  test('controle de tentativas indisponível recusa o login (fail closed) → 503', async () => {
     const hash = await bcrypt.hash('certa', 4);
-    on(SQL_RATE, () => { throw new Error('db down'); });
+    on(/tb_login_tentativa/, () => { throw new Error('db down'); });
     on(SQL_LOGIN, () => [{ id: 10, id_condominio: 1, email: 'existe@teste.local', senha_hash: hash, status: 'ativo', tipo_perfil_id: 2 }]);
     const res = await request(app).post('/api/login').send({ login: 'existe@teste.local', password: 'certa' });
     expect(res.status).toBe(503);
+    expect(res.body.code).toBe('LOGIN_UNAVAILABLE');
     expect(res.body.token).toBeUndefined();
   });
 
   test('e-mail sem dígitos não casa usuário com cpf vazio', async () => {
-    on(SQL_RATE, () => [{ falhas_login: 0, falhas_ip: 0 }]);
     on(SQL_LOGIN, () => []);
     await request(app).post('/api/login').send({ login: 'semdigitos@teste.local', password: 'x' });
     expect(callsMatching(SQL_LOGIN)[0].replacements.loginCpf).toBe('');
@@ -134,7 +138,6 @@ describe('Login', () => {
   });
 
   test('dispositivo/SO/navegador declarados por cliente direto não vão para as colunas', async () => {
-    on(SQL_RATE, () => [{ falhas_login: 0, falhas_ip: 0 }]);
     on(SQL_LOGIN, () => []);
     await request(app).post('/api/login')
       .set('X-Forwarded-For', '203.0.113.9')
@@ -148,7 +151,6 @@ describe('Login', () => {
   });
 
   test('IP enviado pelo navegador não substitui o IP observado no log', async () => {
-    on(SQL_RATE, () => [{ falhas_login: 0, falhas_ip: 0 }]);
     on(SQL_LOGIN, () => []);
     await request(app).post('/api/login').set('X-Forwarded-For', '203.0.113.9').send({ login: 'a@teste.local', password: 'x', ip: '1.2.3.4' });
     const log = callsMatching(/INSERT INTO "condominio-bh"\.tb_sgw_log_acesso/)[0];
@@ -158,34 +160,40 @@ describe('Login', () => {
 
   describe('proxy confiável (back-cond.php chamando em localhost)', () => {
     const logDoLogin = () => callsMatching(/INSERT INTO "condominio-bh"\.tb_sgw_log_acesso/)[0];
-    const rateDoLogin = () => callsMatching(SQL_RATE)[0];
+    const chaveIp = () => callsMatching(SQL_TENT)[0].replacements.chave_b;
 
     beforeEach(() => {
-      on(SQL_RATE, () => [{ falhas_login: 0, falhas_ip: 0 }]);
-      on(SQL_LOGIN, () => []);
+        on(SQL_LOGIN, () => []);
     });
 
     test('loopback com X-Client-IP: limite e log usam o IP do cliente', async () => {
-      await request(app).post('/api/login').set('X-Client-IP', '198.51.100.7').send({ login: 'a@teste.local', password: 'x' });
-      expect(rateDoLogin().replacements.ip).toBe('198.51.100.7');
+      await request(app).post('/api/login').set('X-Proxy-Key', process.env.PROXY_SHARED_SECRET).set('X-Client-IP', '198.51.100.7').send({ login: 'a@teste.local', password: 'x' });
+      expect(chaveIp()).toBe('lbf:ip:198.51.100.7');
       expect(logDoLogin().replacements.ip).toBe('198.51.100.7');
       expect(logDoLogin().replacements.mensagem).toMatch(/via_proxy=(127\.0\.0\.1|::1)/);
     });
 
-    test('loopback sem IP do cliente: vale só o limite por login', async () => {
-      on(SQL_RATE, () => [{ falhas_login: 0, falhas_ip: 999 }]);
-      const res = await request(app).post('/api/login').send({ login: 'a@teste.local', password: 'x' });
-      expect(res.status).not.toBe(429);
-      expect(rateDoLogin().replacements.ip).toBeNull();
+    test('proxy autenticado sem IP do cliente → 400 CLIENT_IP_INVALIDO, sem reservar', async () => {
+      const res = await request(app).post('/api/login').set('X-Proxy-Key', process.env.PROXY_SHARED_SECRET).send({ login: 'a@teste.local', password: 'x' });
+      expect(res.status).toBe(400);
+      expect(res.body.code).toBe('CLIENT_IP_INVALIDO');
+      expect(callsMatching(SQL_TENT)).toHaveLength(0);
     });
 
-    test('loopback com IP do cliente inválido é ignorado', async () => {
-      await request(app).post('/api/login').send({ login: 'a@teste.local', password: 'x', ip: 'nao-e-ip' });
-      expect(rateDoLogin().replacements.ip).toBeNull();
+    test('proxy autenticado com IP do cliente inválido → 400', async () => {
+      const res = await request(app).post('/api/login').set('X-Proxy-Key', process.env.PROXY_SHARED_SECRET).set('X-Client-IP', 'nao-e-ip').send({ login: 'a@teste.local', password: 'x' });
+      expect(res.status).toBe(400);
+    });
+
+    test('loopback sem chave: X-Client-IP ignorado, vale o IP observado', async () => {
+      const res = await request(app).post('/api/login').set('X-Client-IP', '198.51.100.7').send({ login: 'a@teste.local', password: 'x' });
+      expect(res.status).toBe(200);
+      expect(chaveIp()).toMatch(/^lbf:ip:(127\.0\.0\.1|::1|0:0:0:0::\/64)$/);
+      expect(logDoLogin().replacements.ip).not.toBe('198.51.100.7');
     });
 
     test('cliente externo com X-Client-IP forjado continua limitado pelo IP real', async () => {
-      on(SQL_RATE, (r) => [{ falhas_login: 0, falhas_ip: r.ip === '203.0.113.9' ? 30 : 0 }]);
+      bloquearLogin((c) => c === 'lbf:ip:203.0.113.9');
       const res = await request(app).post('/api/login')
         .set('X-Forwarded-For', '203.0.113.9')
         .set('X-Client-IP', '198.51.100.7')
@@ -198,9 +206,10 @@ describe('Login', () => {
       try {
         await request(app).post('/api/login')
           .set('X-Forwarded-For', '192.0.2.50')
+          .set('X-Proxy-Key', process.env.PROXY_SHARED_SECRET)
           .set('X-Client-IP', '198.51.100.8')
           .send({ login: 'a@teste.local', password: 'x' });
-        expect(rateDoLogin().replacements.ip).toBe('198.51.100.8');
+        expect(chaveIp()).toBe('lbf:ip:198.51.100.8');
       } finally {
         delete process.env.TRUSTED_PROXY_IPS;
       }
@@ -209,7 +218,6 @@ describe('Login', () => {
 
   test('login com bcrypt válido devolve JWT com tv atual', async () => {
     const hash = await bcrypt.hash('senha123', 4);
-    on(SQL_RATE, () => [{ falhas_login: 0, falhas_ip: 0 }]);
     on(SQL_LOGIN, () => [{ id: 10, id_condominio: 1, email: 'a@teste.local', senha_hash: hash, status: 'ativo', tipo_perfil_id: 2 }]);
     fakeDb._fake.setUsuarioSessao(10, { token_version: 4 });
     const res = await request(app).post('/api/login').send({ login: 'a@teste.local', password: 'senha123' });
@@ -225,7 +233,6 @@ describe('Login', () => {
     ['marcador RESET', 'RESET', 'RESET'],
     ['texto puro legado', 'senha123', 'senha123']
   ])('senha_hash %s não autentica', async (_nome, senhaHash, senhaDigitada) => {
-    on(SQL_RATE, () => [{ falhas_login: 0, falhas_ip: 0 }]);
     on(SQL_LOGIN, () => [{ id: 10, id_condominio: 1, email: 'a@teste.local', senha_hash: senhaHash, status: 'ativo', tipo_perfil_id: 2 }]);
     const res = await request(app).post('/api/login').send({ login: 'a@teste.local', password: senhaDigitada || 'x' });
     expect(res.body.check).toBe(false);

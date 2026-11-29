@@ -491,12 +491,12 @@ describe('IP real e proxy autenticado', () => {
     }
   });
 
-  test('o login (ipCliente.js) não foi alterado: proxy confiável sem chave segue aceito lá', async () => {
+  test('login segue a mesma regra (29/11/2026): proxy confiável sem chave → 401 no login também', async () => {
     process.env.TRUSTED_PROXY_IPS = '192.0.2.50';
-    on(/FROM "condominio-bh"\.tb_sgw_log_acesso\s+WHERE acao = 'LOGIN'/, () => [{ falhas_login: 0, falhas_ip: 0 }]);
     on(/tu\.senha_hash,[\s\S]*FROM "condominio-bh"\."tb-usuarios" tu/, () => []);
     const res = await request(app).post('/api/login').set('X-Forwarded-For', '192.0.2.50').set('X-Client-IP', '198.51.100.8').send({ login: 'a@teste.local', password: 'x' });
-    expect(res.status).toBe(200);
+    expect(res.status).toBe(401);
+    expect(res.body.code).toBe('PROXY_NAO_AUTENTICADO');
   });
 });
 

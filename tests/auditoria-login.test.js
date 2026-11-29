@@ -8,7 +8,7 @@ const fakeDb = require('./helpers/fakeDb');
 const { _sanitizar } = require('../src/helpers/auditoria');
 const { valorParaLog, fingerprint } = require('../src/helpers/logSeguro');
 
-const { on, callsMatching } = fakeDb._fake;
+const { on, callsMatching, bloquearLogin } = fakeDb._fake;
 const logsAcesso = () => callsMatching(/INSERT INTO "condominio-bh"\.tb_sgw_log_acesso/);
 // Vetores que passam pelo validador de /api/login (regex de e-mail sem espaço
 // e qualquer string com 11 dígitos) e por isso chegavam ao log.
@@ -61,38 +61,35 @@ describe('tb_sgw_log_acesso não guarda payload malicioso', () => {
     expect(log.replacements.mensagem.length).toBeLessThanOrEqual(1000);
   });
 
-  test('rate limit de login compara pelo mesmo fingerprint gravado', async () => {
+  test('controle de tentativas não guarda o login em claro', async () => {
     await tentarLogin({ login: SQLI, password: 'senha-qualquer-123' });
-    const [consulta] = callsMatching(/FROM "condominio-bh"\.tb_sgw_log_acesso\s+WHERE acao = 'LOGIN'/);
-    expect(consulta.replacements.login).toBe(fingerprint(SQLI.toLowerCase()));
-    expect(JSON.stringify(consulta.replacements)).not.toContain(SQLI);
+    const [reserva] = callsMatching(/INSERT INTO "condominio-bh"\.tb_login_tentativa/);
+    expect(reserva.replacements.chave_a).toMatch(/^lbf:ip:/);
+    expect(JSON.stringify(reserva.replacements)).not.toContain(SQLI);
   });
 
   test('tentativas já bloqueadas só são gravadas até o limite por IP da janela', async () => {
-    on(/FROM "condominio-bh"\.tb_sgw_log_acesso\s+WHERE acao = 'LOGIN'/, () => [{ falhas_login: 0, falhas_ip: 99 }]);
+    bloquearLogin((c) => c.startsWith('lbf:ip:'));
     for (let i = 0; i < 35; i += 1) {
-      const res = await request(app).post('/api/login').set('X-Client-IP', '203.0.113.9').send({ login: 'a@b.com', password: 'senha-qualquer-123' });
+      const res = await request(app).post('/api/login').set('X-Forwarded-For', '203.0.113.9').send({ login: 'a@b.com', password: 'senha-qualquer-123' });
       expect(res.status).toBe(429);
     }
     expect(logsAcesso()).toHaveLength(30);
   });
 
-  test('sem IP confiável (proxy não informou o cliente): balde persistente por proxy, 429 após o limite', async () => {
-    const statuses = [];
-    for (let i = 0; i < 32; i += 1) {
-      // Loopback é proxy confiável; sem X-Client-IP não há IP efetivo.
-      const res = await request(app).post('/api/login')
-        .send({ login: 'a@b.com', password: 'senha-qualquer-123' });
-      statuses.push(res.status);
+  test('proxy autenticado sem X-Client-IP → 400, sem reservar tentativa; gravação no log tem teto', async () => {
+    for (let i = 0; i < 35; i += 1) {
+      const res = await request(app).post('/api/login').set('X-Proxy-Key', process.env.PROXY_SHARED_SECRET)
+        .send({ login: `a${i}@b.com`, password: 'senha-qualquer-123' });
+      expect(res.status).toBe(400);
+      expect(res.body.code).toBe('CLIENT_IP_INVALIDO');
     }
-    expect(statuses.slice(0, 30).every((s) => s !== 429)).toBe(true);
-    expect(statuses.slice(30)).toEqual([429, 429]);
-    const chaves = new Set(callsMatching(/INSERT INTO "condominio-bh"\.tb_rate_limit/).map((c) => c.replacements.chave));
-    expect([...chaves].filter((c) => c.startsWith('login-proxy-sem-ip:'))).toHaveLength(1);
+    expect(callsMatching(/INSERT INTO "condominio-bh"\.tb_login_tentativa/)).toHaveLength(0);
+    expect(logsAcesso()).toHaveLength(30);
   });
 
   test('sem IP confiável, gravação de bloqueados também tem teto (sem "return true")', async () => {
-    on(/FROM "condominio-bh"\.tb_sgw_log_acesso\s+WHERE acao = 'LOGIN'/, () => [{ falhas_login: 99, falhas_ip: 0 }]);
+    bloquearLogin((c) => c.startsWith('lbf:ac:'));
     for (let i = 0; i < 35; i += 1) {
       expect((await tentarLogin({ login: 'a@b.com', password: 'senha-qualquer-123' })).status).toBe(429);
     }
