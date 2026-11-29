@@ -41,6 +41,9 @@ const _montarSsl = () => {
 
 module.exports = {
     dialect: 'postgres',
+    // Sem log de SQL: o Sequelize imprimiria cada instrução COM os valores
+    // (e-mail, IP, chaves) nos logs da Vercel.
+    logging: false,
     dialectModule: require('pg'),
     host: process.env.DB_HOST_SQL_POSTGRE,
     port: process.env.PORTA_SQL_POSTGRE,

@@ -16,12 +16,29 @@ const RETENCAO_HORAS = 48;
 const LOTE_LIMPEZA = 1000;
 const MAX_LOTES_LIMPEZA = 5;
 
+// Diagnóstico para log por LISTA PERMITIDA: só operação (fixa, do código),
+// tipo do erro e SQLSTATE, cada um validado por formato. Nenhuma mensagem
+// original (nem parcial), SQL, parâmetros, detail, host ou usuário.
+// Ex.: { operacao: 'reservar', tipo: 'SequelizeDatabaseError', sqlstate: '42501' }
+const OPERACOES = new Set(['reservar', 'devolver', 'sucesso', 'limpeza']);
+
+function diagnosticoErro(erro, operacao = null) {
+  const op = OPERACOES.has(operacao) ? operacao : null;
+  if (!erro) return { operacao: op, tipo: null, sqlstate: null };
+  const pg = erro.parent || erro.original || erro;
+  const codigo = pg && typeof pg.code === 'string' ? pg.code : '';
+  const sqlstate = /^[0-9A-Z]{5}$/.test(codigo) || /^E[A-Z_]{2,30}$/.test(codigo) ? codigo : null;
+  const tipo = typeof erro.name === 'string' && /^[A-Za-z]{1,60}$/.test(erro.name) ? erro.name : null;
+  return { operacao: op, tipo, sqlstate };
+}
+
 class ErroRateLimitIndisponivel extends Error {
-  constructor(causa) {
+  constructor(causa, operacao = null) {
     super('Rate limit indisponível.');
     this.name = 'ErroRateLimitIndisponivel';
     this.status = 503;
     this.causa = causa ? String(causa.message || causa) : null;
+    this.diagnostico = diagnosticoErro(causa, operacao);
   }
 }
 
@@ -136,5 +153,6 @@ module.exports = {
   cooldown,
   limparRateLimit,
   ErroRateLimitIndisponivel,
+  diagnosticoErro,
   RETENCAO_HORAS
 };

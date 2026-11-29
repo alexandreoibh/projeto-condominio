@@ -11,6 +11,7 @@ const { getJwtSecret } = require("../helpers/segredos");
 const { lerTokenVersion, incrementarTokenVersion } = require("../helpers/sessao");
 const { valorParaLog, idRequisicao } = require("../helpers/logSeguro");
 const rateLimit = require("../helpers/rateLimit");
+const { diagnosticoErro } = rateLimit;
 const bruteForce = require("../helpers/loginBruteForce");
 
 // Login gravado em tb_sgw_log_acesso só se tiver formato de e-mail/CPF/usuário;
@@ -67,6 +68,12 @@ class Login {
 
   _ehHashBcrypt(passwordHash) {
     return /^\$2[aby]\$\d{2}\$/.test(String(passwordHash || ""));
+  }
+
+  // Causa do erro do controle de tentativas, sem SQL, parâmetros nem dados
+  // pessoais: só { operacao, tipo, sqlstate } (lista permitida).
+  _diagnostico(error) {
+    return error && error.diagnostico ? error.diagnostico : diagnosticoErro(error);
   }
 
   // IP observado pelo servidor. Com app.set("trust proxy", 1), req.ip vem do
@@ -188,7 +195,7 @@ class Login {
         retryAfter: reserva.retryAfter || reserva.retryAfterBloqueio
       };
     } catch (error) {
-      console.error("[login] Controle de tentativas indisponível (entrada inválida):", error?.message);
+      console.error("[login] Controle de tentativas indisponível (entrada inválida):", JSON.stringify(this._diagnostico(error)));
       limite = { bloqueado: true, erro: true, retryAfter: null };
     }
     if (await this._podeGravarFalha(req, "invalido")) {
@@ -414,7 +421,7 @@ class Login {
       try {
         reserva = await bruteForce.reservar(bruteForce.dimensoesLogin(origem, login));
       } catch (error) {
-        console.error("[login] Controle de tentativas indisponível (login recusado):", error?.message);
+        console.error("[login] Controle de tentativas indisponível (login recusado):", JSON.stringify(this._diagnostico(error)));
         await this._registrarLogAcesso(req, {
           emailInformado: login,
           sucesso: false,
@@ -525,7 +532,7 @@ class Login {
       try {
         await bruteForce.sucesso(reserva);
       } catch (error) {
-        console.error("[login] Falha ao limpar tentativas após sucesso:", error?.message);
+        console.error("[login] Falha ao limpar tentativas após sucesso:", JSON.stringify(this._diagnostico(error)));
       }
 
       const tokenVersion = await lerTokenVersion(result.id);

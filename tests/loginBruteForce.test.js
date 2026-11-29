@@ -549,3 +549,57 @@ describe('limpeza controlada', () => {
     expect(state.loginTentativa.get('lbf:ip:bloqueado-longo')).toBeDefined();
   });
 });
+
+describe('diagnóstico sanitizado do controle de tentativas', () => {
+  const { diagnosticoErro, ErroRateLimitIndisponivel } = require('../src/helpers/rateLimit');
+  const CHAVE = 'lbf:ui:sZZkl33f-e9NctiBVgX0uILKEuha77qi8UgULTb50oc:203.0.113.77';
+  const erroSequelize = (code, message, routine) => {
+    const parent = Object.assign(new Error(message), { code, routine, detail: `Key (chave)=(${CHAVE}) already exists.` });
+    return Object.assign(new Error(message), {
+      name: 'SequelizeDatabaseError', parent, original: parent,
+      sql: `INSERT ... VALUES ('${CHAVE}') -- morador@teste.local`, parameters: { chave: CHAVE }
+    });
+  };
+
+  test('lista permitida: só operação, tipo e SQLSTATE; nenhuma mensagem, SQL, detail ou valor', () => {
+    const msg = `duplicate key value (chave)=(${CHAVE}) for morador@teste.local`;
+    const d = new ErroRateLimitIndisponivel(erroSequelize('23505', msg, '_bt_check_unique'), 'reservar').diagnostico;
+    expect(d).toEqual({ operacao: 'reservar', tipo: 'SequelizeDatabaseError', sqlstate: '23505' });
+    const texto = JSON.stringify(d);
+    for (const proibido of [CHAVE, '203.0.113.77', 'morador@teste.local', 'INSERT', 'duplicate', '_bt_check_unique']) {
+      expect(texto).not.toContain(proibido);
+    }
+  });
+
+  test('42501 (sem GRANT), 42P10 (sem PK) e 42P01 (sem tabela) identificáveis pelo SQLSTATE', () => {
+    for (const code of ['42501', '42P10', '42P01', '28P01']) {
+      expect(diagnosticoErro(erroSequelize(code, 'qualquer'), 'reservar').sqlstate).toBe(code);
+    }
+  });
+
+  test('formatos inválidos viram null (tipo, código e operação)', () => {
+    const estranho = Object.assign(new Error('x'), { name: 'Erro <script>', code: "42501'; DROP" });
+    expect(diagnosticoErro(estranho, 'operacao-inventada')).toEqual({ operacao: null, tipo: null, sqlstate: null });
+    const rede = Object.assign(new Error('connect ECONNREFUSED 10.0.0.5:5432'), { name: 'SequelizeConnectionRefusedError', parent: { code: 'ECONNREFUSED', message: 'connect ECONNREFUSED 10.0.0.5:5432' } });
+    expect(diagnosticoErro(rede)).toEqual({ operacao: null, tipo: 'SequelizeConnectionRefusedError', sqlstate: 'ECONNREFUSED' });
+    expect(diagnosticoErro(null, 'limpeza')).toEqual({ operacao: 'limpeza', tipo: null, sqlstate: null });
+  });
+
+  test('o 503 do login loga o diagnóstico (SQLSTATE) e continua fail closed', async () => {
+    on(/tb_login_tentativa/, () => { throw erroSequelize('42501', 'permission denied for table tb_login_tentativa', 'aclcheck_error'); });
+    const erro = jest.spyOn(console, 'error').mockImplementation(() => {});
+    try {
+      const res = await tentar(EMAIL, SENHA);
+      expect(res.status).toBe(503);
+      expect(res.body.code).toBe('LOGIN_UNAVAILABLE');
+      const linha = erro.mock.calls.map((c) => c.join(' ')).find((l) => l.includes('Controle de tentativas indisponível'));
+      expect(linha).toContain('"sqlstate":"42501"');
+      expect(linha).toContain('"operacao":"reservar"');
+      expect(linha).not.toContain(EMAIL);
+      expect(linha).not.toContain('203.0.113.10');
+      expect(linha).not.toContain('lbf:');
+    } finally {
+      erro.mockRestore();
+    }
+  });
+});

@@ -27,7 +27,7 @@ const crypto = require('crypto');
 const net = require('net');
 const { QueryTypes } = require('sequelize');
 const postgres = require('../database/postgres');
-const { ErroRateLimitIndisponivel } = require('./rateLimit');
+const { ErroRateLimitIndisponivel, diagnosticoErro } = require('./rateLimit');
 const { normalizarLogin } = require('./recuperacaoCripto');
 const { getJwtSecret } = require('./segredos');
 const { resolverIpRecuperacao } = require('./ipRecuperacao');
@@ -173,7 +173,7 @@ async function devolver(dims, { executor = executorPadrao } = {}) {
         { ..._replacements([d], false), limpa_a: d.atingiu === true }
       );
     } catch (error) {
-      throw new ErroRateLimitIndisponivel(error);
+      throw new ErroRateLimitIndisponivel(error, 'devolver');
     }
   }
 }
@@ -192,15 +192,15 @@ async function reservar(dims, { executor = executorPadrao } = {}) {
     const selects = dims.map((_, i) => `SELECT * FROM u_${SUFIXOS[i]}`).join(' UNION ALL ');
     rows = await executor(`WITH ${ctes}\n${selects}`, _replacements(dims, true));
   } catch (error) {
-    throw new ErroRateLimitIndisponivel(error);
+    throw new ErroRateLimitIndisponivel(error, 'reservar');
   }
   if (!rows || rows.length !== dims.length) {
-    throw new ErroRateLimitIndisponivel(new Error('reserva de login sem retorno'));
+    throw new ErroRateLimitIndisponivel(new Error('reserva de login sem retorno'), 'reservar');
   }
   const porChave = new Map(rows.map((r) => [r.chave, r]));
   const resultado = dims.map((d) => {
     const row = porChave.get(d.chave);
-    if (!row) throw new ErroRateLimitIndisponivel(new Error('reserva de login incompleta'));
+    if (!row) throw new ErroRateLimitIndisponivel(new Error('reserva de login incompleta'), 'reservar');
     const tentativas = Number.parseInt(row.tentativas, 10);
     const retryAfter = Math.max(1, Number.parseInt(row.retry_after, 10) || BLOQUEIO_SEG);
     return { ...d, tentativas, retryAfter, permitido: tentativas <= d.limite, atingiu: tentativas === d.limite };
@@ -234,7 +234,7 @@ async function sucesso(reserva, { executor = executorPadrao } = {}) {
     try {
       await executor(`DELETE FROM ${TABELA} WHERE chave = :chave RETURNING chave`, { chave: ui.chave });
     } catch (error) {
-      throw new ErroRateLimitIndisponivel(error);
+      throw new ErroRateLimitIndisponivel(error, 'sucesso');
     }
   }
   await devolver(dims.filter((d) => d.tipo !== 'ui'), { executor });
@@ -278,7 +278,7 @@ async function limparOportunista({ executor = executorPadrao, sorteio = () => cr
   try {
     return await limparExpirados({ executor, lotes: 1 });
   } catch (error) {
-    console.error('[login] Falha na limpeza de tentativas expiradas:', error?.message);
+    console.error('[login] Falha na limpeza de tentativas expiradas:', JSON.stringify(diagnosticoErro(error, 'limpeza')));
     return 0;
   }
 }
