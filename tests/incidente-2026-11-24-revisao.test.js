@@ -105,6 +105,25 @@ describe('Uploads: arquivos poliglotas e PDF ativo', () => {
     expect(validarArquivo(arquivo(Buffer.from('%PDF-1.7\n1 0 obj << /Type /Catalog /Pages 2 0 R >>\n%%EOF')), 'documento').ok).toBe(true);
   });
 
+  test('PDF com prefixo antes de %PDF- (até 1024 bytes) é aceito, alinhado ao front PHP', () => {
+    const corpo = '%PDF-1.7\n1 0 obj << /Type /Catalog /Pages 2 0 R >>\n%%EOF';
+    const comPrefixo = Buffer.concat([Buffer.alloc(200, 0x20), Buffer.from(corpo)]);
+    expect(detectarTipo(comPrefixo, { contexto: 'documento' })).toBe('pdf');
+    expect(validarArquivo(arquivo(comPrefixo), 'documento')).toMatchObject({ ok: true, tipo: 'pdf' });
+    expect(detectarTipo(Buffer.concat([Buffer.alloc(1019, 0x20), Buffer.from(corpo)]), { contexto: 'documento' })).toBe('pdf');
+    expect(detectarTipo(Buffer.concat([Buffer.alloc(1025, 0x20), Buffer.from(corpo)]), { contexto: 'documento' })).toBeNull();
+  });
+
+  test('PDF com prefixo continua recusado se tiver código embutido ou conteúdo ativo', () => {
+    expect(validarArquivo(arquivo(Buffer.from('<?php system($_GET[c]); ?>\n%PDF-1.7\n%%EOF')), 'documento')).toMatchObject({ ok: false, motivo: 'codigo_embutido' });
+    expect(validarArquivo(arquivo(Buffer.from('lixo\n%PDF-1.7\n<< /S /JavaScript /JS (x) >>')), 'documento')).toMatchObject({ ok: false, motivo: 'pdf_conteudo_ativo' });
+    expect(validarArquivo(arquivo(Buffer.from('lixo\n%PDF-1.7\n%%EOF')), 'imagem').ok).toBe(false);
+  });
+
+  test('DOCX com [Content_Types].xml fora da primeira entrada é aceito (Google Docs/LibreOffice)', () => {
+    expect(detectarTipo(zip([DOC, CT]), { contexto: 'documento' })).toBe('docx');
+  });
+
   test('PNG simples continua aceito', () => {
     expect(validarArquivo(arquivo(Buffer.concat([PNG, Buffer.alloc(64)])), 'imagem').ok).toBe(true);
   });

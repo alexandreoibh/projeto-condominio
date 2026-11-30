@@ -186,6 +186,8 @@ function _pdfComConteudoAtivo(buf) {
   return /\/(JavaScript|JS|Launch|EmbeddedFile)\b/.test(texto);
 }
 
+const PDF_MAX_PREFIXO = 1024;
+
 function detectarTipo(buffer, { contexto } = {}) {
   const buf = Buffer.isBuffer(buffer) ? buffer : Buffer.from(buffer || []);
   if (buf.length === 0) return null;
@@ -203,6 +205,12 @@ function detectarTipo(buffer, { contexto } = {}) {
   if (_comeca(buf, [0xd0, 0xcf, 0x11, 0xe0, 0xa1, 0xb1, 0x1a, 0xe1])) {
     return contexto === 'documento' ? 'doc' : null; // OLE2: doc/xls legado
   }
+
+  // PDF com bytes antes de "%PDF-" (scanners, ferramentas web): leitores de
+  // PDF toleram o prefixo, e o front PHP aceita até 1024 bytes
+  // (security_magic_matches). Só testado depois das assinaturas no byte 0;
+  // conteúdo ativo e código embutido continuam checados no arquivo inteiro.
+  if (contexto !== 'certificado' && buf.slice(0, PDF_MAX_PREFIXO + 5).indexOf('%PDF-', 0, 'latin1') > 0) return 'pdf';
 
   if (contexto === 'certificado') {
     const texto = buf.slice(0, 64).toString('utf8').trimStart();
