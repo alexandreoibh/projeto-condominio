@@ -67,7 +67,9 @@ const despacharEmailReserva = despacharEmail;
 // Envio da fila de mensagens: uma única tentativa (sem retry após timeout, que
 // poderia duplicar), env lida no momento da chamada, valida `success` no corpo.
 // Retorna { resultado, http_status, codigo }; nunca lança. "aceito" não é entrega.
-async function enviarEmailFila(payload) {
+// opcoes.httpIndeterminado: 5xx adicionais tratados como indeterminados (status
+// 5) — usado só por templates da allowlist (templatesFila); o corpo não muda.
+async function enviarEmailFila(payload, { httpIndeterminado = [] } = {}) {
   const { RESULTADO, enviarUmaVez } = require('./dispatchResultado');
   const url = process.env.EMAIL_DISPATCH_URL;
   const chave = process.env.PUBLIC_EMAIL_DISPATCH_KEY;
@@ -89,7 +91,9 @@ async function enviarEmailFila(payload) {
     timeoutMs: TIMEOUT_MS,
     sucessoNegocio: (data) => data.success === true,
     descricao: (data) => data.message,
-    segredos: [chave]
+    segredos: [chave],
+    httpIndeterminadoExtra: (Array.isArray(httpIndeterminado) ? httpIndeterminado : [])
+      .filter((codigo) => Number.isInteger(codigo) && codigo >= 500 && codigo <= 599)
   });
 }
 

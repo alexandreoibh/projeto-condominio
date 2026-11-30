@@ -411,10 +411,117 @@ describe('enviarEmailFila (serviço real, fetch mockado)', () => {
     expect(global.fetch).toHaveBeenCalledTimes(1);
   });
 
+  test.each([
+    [500, { success: false }, 'indeterminado'],
+    [503, 'Service Unavailable', 'indeterminado'],
+    [502, 'x', 'indeterminado'],
+    [504, 'x', 'indeterminado'],
+    [501, { success: false }, 'rejeitado'],
+    [422, { success: false }, 'rejeitado'],
+    [400, { success: false }, 'rejeitado'],
+    [200, { success: true }, 'aceito']
+  ])('com httpIndeterminado [500, 503] (aprovacao_pendente): HTTP %s → %s', async (http, corpo, esperado) => {
+    global.fetch = jest.fn(async () => resposta(http, corpo));
+    const r = await enviarEmailFila({ _ref: 'fila_9', emails: ['a@b.c'] }, { httpIndeterminado: [500, 503] });
+    expect(r.resultado).toBe(esperado);
+    expect(global.fetch).toHaveBeenCalledTimes(1);
+    // O corpo enviado ao PHP não muda.
+    expect(JSON.parse(global.fetch.mock.calls[0][1].body)).toEqual({ _ref: 'fila_9', emails: ['a@b.c'] });
+  });
+
+  test('httpIndeterminado só aceita 5xx: 4xx e valores inválidos são ignorados', async () => {
+    global.fetch = jest.fn(async () => resposta(422, { success: false }));
+    const r = await enviarEmailFila({ _ref: 'fila_9' }, { httpIndeterminado: [422, '500', 200] });
+    expect(r.resultado).toBe('rejeitado');
+  });
+
   test('sem configuração → nao_configurado, sem fetch', async () => {
     delete process.env.EMAIL_DISPATCH_URL;
     const r = await enviarEmailFila({ _ref: 'fila_9' });
     expect(r.resultado).toBe('nao_configurado');
     expect(global.fetch).not.toHaveBeenCalled();
+  });
+});
+
+// ------------------------------------------- payload estruturado (allowlist)
+describe('e-mail com payload estruturado (coluna payload, migration 20261130000001)', () => {
+  const PAYLOAD = {
+    versao: 1, condominio_nome: 'Ed. Alfa', total_pendentes: 1, pedidos_omitidos: 0, link: 'https://emorador.com.br/aprovacao',
+    pedidos: [{ unidade_rotulo: 'Bloco', bloco: 'A', apartamento: '101', morador_nome: 'Maria', espaco_nome: 'Salão',
+      taxa_reserva: 'R$ 150,00', custo_limpeza: null, data_solicitacao: '28/11/2026', data_evento: '05/12/2026' }]
+  };
+  const itemEmail = (extra) => instalarFila({
+    itens: [{ id: 1, tipo: 'email', id_usuario_destino: 10, assunto: 'Assunto', mensagem_bruta: 'texto', ...extra }],
+    usuarios: USUARIOS
+  });
+
+  test('payload NULL (mensagens antigas) mantém exatamente o caminho mensagem_morador', async () => {
+    for (const extra of [{ payload: null }, {}]) {
+      emailService.enviarEmailFila.mockClear();
+      const { fila } = itemEmail(extra);
+      await processar();
+      expect(emailService.enviarEmailFila).toHaveBeenCalledWith({
+        _ref: 'fila_1',
+        template: 'mensagem_morador',
+        emails: ['morador@teste.local'],
+        mensagem: { assunto: 'Assunto', texto: 'texto', remetente_nome: 'e-Morador', condominio_nome: 'Condomínio Teste' }
+      });
+      expect(fila[0].status).toBe(2);
+    }
+  });
+
+  test('módulo da allowlist com payload válido (objeto JSONB ou string) usa o template novo, só com dados', async () => {
+    for (const payload of [PAYLOAD, JSON.stringify(PAYLOAD)]) {
+      emailService.enviarEmailFila.mockClear();
+      const { fila } = itemEmail({ modulo: 'cron_aprovacao_pendente', payload });
+      await processar();
+      expect(emailService.enviarEmailFila).toHaveBeenCalledWith(
+        { _ref: 'fila_1', template: 'aprovacao_pendente', emails: ['morador@teste.local'], assunto: 'Assunto', dados: PAYLOAD },
+        { httpIndeterminado: [500, 503] }
+      );
+      expect(fila[0].status).toBe(2);
+    }
+  });
+
+  test('payload NULL chama enviarEmailFila com um único argumento (sem 500/503 indeterminado)', async () => {
+    itemEmail({ payload: null });
+    await processar();
+    expect(emailService.enviarEmailFila.mock.calls[0]).toHaveLength(1);
+  });
+
+  test('aprovacao_pendente: resultado indeterminado (500/503 do PHP) → status 5, sem reenvio', async () => {
+    const { fila } = itemEmail({ modulo: 'cron_aprovacao_pendente', payload: PAYLOAD });
+    emailService.enviarEmailFila.mockImplementation(async () => ({ resultado: 'indeterminado', http_status: 500, codigo: 'EMAIL_INDETERMINADO:HTTP_500' }));
+    await processar();
+    expect(fila[0]).toMatchObject({ status: 5, falha: 'EMAIL_INDETERMINADO:HTTP_500' });
+    await processar();
+    expect(emailService.enviarEmailFila).toHaveBeenCalledTimes(1);
+  });
+
+  test.each([
+    ['módulo fora da allowlist', { modulo: 'comunicado', payload: PAYLOAD }],
+    ['módulo nulo', { modulo: null, payload: PAYLOAD }],
+    ['HTML em campo', { modulo: 'cron_aprovacao_pendente', payload: { ...PAYLOAD, condominio_nome: '<b>x</b>' } }],
+    ['campo extra', { modulo: 'cron_aprovacao_pendente', payload: { ...PAYLOAD, html: 'x' } }],
+    ['tipo errado', { modulo: 'cron_aprovacao_pendente', payload: { ...PAYLOAD, total_pendentes: '1' } }],
+    ['total inconsistente', { modulo: 'cron_aprovacao_pendente', payload: { ...PAYLOAD, total_pendentes: 9 } }],
+    ['link externo', { modulo: 'cron_aprovacao_pendente', payload: { ...PAYLOAD, link: 'https://evil.example/x' } }],
+    ['JSON inválido', { modulo: 'cron_aprovacao_pendente', payload: '{nao-e-json' }],
+    ['grande demais', { modulo: 'cron_aprovacao_pendente', payload: 'x'.repeat(130 * 1024) }]
+  ])('%s → 3 (PAYLOAD_INVALIDO), sem envio', async (_nome, extra) => {
+    const { fila } = itemEmail(extra);
+    await processar();
+    expect(emailService.enviarEmailFila).not.toHaveBeenCalled();
+    expect(fila[0]).toMatchObject({ status: 3, falha: 'PAYLOAD_INVALIDO' });
+  });
+
+  test('isolamento continua valendo para payload: destinatário de outro condomínio → 3', async () => {
+    const { fila } = instalarFila({
+      itens: [{ id: 1, tipo: 'email', id_condominio: 1, id_usuario_destino: 20, modulo: 'cron_aprovacao_pendente', payload: PAYLOAD }],
+      usuarios: USUARIOS
+    });
+    await processar();
+    expect(emailService.enviarEmailFila).not.toHaveBeenCalled();
+    expect(fila[0]).toMatchObject({ status: 3, falha: 'DESTINATARIO_NAO_ENCONTRADO_NO_CONDOMINIO' });
   });
 });

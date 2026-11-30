@@ -12,6 +12,7 @@ const { despacharEncomendaEntregaEmail } = require('../service/encomendaEntregaE
 const { whatsappHabilitado, enviarWhatsappFila } = require('../service/whatsappDispatchService');
 const { despacharTelegram, enviarTelegramFila } = require('../service/telegramDispatchService');
 const { RESULTADO: RESULTADO_ENVIO, sanitizarErro } = require('../service/dispatchResultado');
+const { resolverTemplateFila } = require('../helpers/templatesFila');
 const { waitUntil } = require('@vercel/functions');
 const { buildAvatarProxyUrl, buildConsumoImagemProxyUrl, buildDashboardImagemProxyUrl, getBlobReadToken, isAvatarProxyUrl, resolveBlobUrl, contentTypeImagemSegura, caminhoImagemValidoParaGravar } = require('../helpers/avatarProxy');
 const { normalizarCpf, cpfValido } = require('../helpers/cpf');
@@ -14716,6 +14717,23 @@ class CondominioController {
     if (item.tipo === 'email') {
       const email = this._normalizarTextoOuNull(destinatario.email);
       if (!email) return { falha: 'EMAIL_SEM_ENDERECO' };
+      // Payload estruturado (coluna aditiva, migration 20261130000001): só
+      // módulos da allowlist de templatesFila, validados campo a campo; o
+      // HTML é do PHP. payload NULL (todas as mensagens antigas) segue o
+      // caminho original abaixo, sem nenhuma diferença.
+      if (item.payload !== null && item.payload !== undefined) {
+        const resolvido = resolverTemplateFila(item.modulo, item.payload);
+        if (!resolvido) return { falha: 'PAYLOAD_INVALIDO' };
+        return {
+          enviar: () => enviarEmailFila({
+            _ref: ref,
+            template: resolvido.template,
+            emails: [email],
+            assunto: item.assunto || '',
+            dados: resolvido.dados
+          }, { httpIndeterminado: resolvido.httpIndeterminado })
+        };
+      }
       const { remetenteNome, condominioNome } = await this._resolverRemetenteECondominioFila(item);
       // Template `mensagem_morador` já existe no public-email-dispatch.php.
       return {

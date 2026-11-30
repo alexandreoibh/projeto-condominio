@@ -21,13 +21,16 @@ const HTTP_INDETERMINADO = new Set([502, 504]);
  * @param {number} httpStatus
  * @param {object|null} data corpo JSON (null se ilegível)
  * @param {(data:object) => boolean} sucessoNegocio confere o sucesso de negócio
+ * @param {number[]} [httpIndeterminadoExtra] 5xx adicionais tratados como
+ *   indeterminados (só quem passar; ex.: template aprovacao_pendente → 500, 503).
  */
-function classificarResposta(httpStatus, data, sucessoNegocio) {
+function classificarResposta(httpStatus, data, sucessoNegocio, httpIndeterminadoExtra = []) {
   if (httpStatus >= 200 && httpStatus < 300) {
     if (data === null) return RESULTADO.INDETERMINADO; // 2xx com corpo ilegível
     return sucessoNegocio(data) ? RESULTADO.ACEITO : RESULTADO.REJEITADO;
   }
   if (HTTP_INDETERMINADO.has(httpStatus)) return RESULTADO.INDETERMINADO;
+  if (Array.isArray(httpIndeterminadoExtra) && httpIndeterminadoExtra.includes(httpStatus)) return RESULTADO.INDETERMINADO;
   return RESULTADO.REJEITADO;
 }
 
@@ -51,7 +54,7 @@ function sanitizarErro(texto, segredos = [], max = 200) {
 // Uma única tentativa HTTP (sem retry: repetir após timeout/erro de rede pode
 // duplicar a mensagem, pois o fornecedor pode já tê-la recebido).
 // Retorna { resultado, http_status, codigo }; nunca lança.
-async function enviarUmaVez({ canal, ref, url, headers, body, timeoutMs, sucessoNegocio, descricao, segredos = [] }) {
+async function enviarUmaVez({ canal, ref, url, headers, body, timeoutMs, sucessoNegocio, descricao, segredos = [], httpIndeterminadoExtra = [] }) {
   const fetch = require('node-fetch');
   let httpStatus = null;
   let data = null;
@@ -71,7 +74,7 @@ async function enviarUmaVez({ canal, ref, url, headers, body, timeoutMs, sucesso
     return { resultado: RESULTADO.INDETERMINADO, http_status: null, codigo };
   }
 
-  const resultado = classificarResposta(httpStatus, data, sucessoNegocio);
+  const resultado = classificarResposta(httpStatus, data, sucessoNegocio, httpIndeterminadoExtra);
   let codigo = null;
   if (resultado !== RESULTADO.ACEITO) {
     const extra = data && descricao ? sanitizarErro(descricao(data), segredos, 120) : '';
