@@ -133,6 +133,11 @@ descrever('relatórios automáticos em PostgreSQL real', () => {
     expect((await q(`SELECT count(*) FROM information_schema.role_table_grants WHERE table_name LIKE 'tb_rel_envio_%' AND grantee = 'PUBLIC'`))[0].count).toBe('0');
     expect(await q(`SELECT has_table_privilege('${ROLE}', '${S}.tb_sgw_rel_envio_log', 'UPDATE') AS u`)).toEqual([{ u: false }]);
     await admin.query(migration._montarSql(ROLE)); // reaplicável
+    // Homologação 30/11/2026: sem USAGE na sequência do id do histórico o INSERT falhava só em execução.
+    await admin.query(`REVOKE USAGE ON SEQUENCE ${S}.tb_sgw_rel_envio_log_id_seq FROM ${ROLE}`);
+    await expect(admin.query(migration._montarSql(ROLE))).rejects.toThrow(/sem USAGE na sequência/);
+    await admin.query(`GRANT USAGE ON SEQUENCE ${S}.tb_sgw_rel_envio_log_id_seq TO ${ROLE}`);
+    await admin.query(migration._montarSql(ROLE));
     expect(await contar('tb_sgw_rel_envio_config')).toBe(7);
   });
 

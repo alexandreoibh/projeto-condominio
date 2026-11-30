@@ -67,6 +67,7 @@ DECLARE
   app_role CONSTANT text := 'app_emorador';
   dono text;
   tabela text;
+  seq_historico text;
 BEGIN
   SELECT tableowner INTO dono FROM pg_tables
    WHERE schemaname = 'condominio-bh' AND tablename = 'tb_rel_envio_ocorrencia';
@@ -97,6 +98,11 @@ BEGIN
   END LOOP;
   IF NOT has_table_privilege(app_role, '"condominio-bh".tb_sgw_rel_envio_log', 'INSERT') THEN
     RAISE EXCEPTION 'Role "%" sem INSERT em "condominio-bh".tb_sgw_rel_envio_log (histórico).', app_role;
+  END IF;
+  -- O id do histórico é serial/identity: sem USAGE na sequência o INSERT falha em execução.
+  seq_historico := pg_get_serial_sequence('"condominio-bh".tb_sgw_rel_envio_log', 'id');
+  IF seq_historico IS NOT NULL AND NOT has_sequence_privilege(app_role, seq_historico, 'USAGE') THEN
+    RAISE EXCEPTION 'Role "%" sem USAGE na sequência % (id do histórico).', app_role, seq_historico;
   END IF;
 END $$;
 
