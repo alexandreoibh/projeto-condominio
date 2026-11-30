@@ -25,7 +25,9 @@ const { _internos: { normalizarEmail, digestDestinatario } } = require('./lembre
 
 const ROTINA = 'relatorios';
 const FUSO = 'America/Sao_Paulo';
-const MAX_REGISTROS = 5000;
+// Teto operacional: o Dompdf do worker PHP (memory_limit 512M) morre com ~1.000 linhas;
+// 500 usa ~256 MB e ~13 s de PDF. A env só pode reduzir.
+const MAX_REGISTROS = 500;
 const MAX_BYTES = 2 * 1024 * 1024;
 const PRAZO_PADRAO_MIN = 15;
 const JANELA_PENDENTE_HORAS = 6;
@@ -44,6 +46,16 @@ function _limiteEnv(nome, padrao) {
 }
 const maxRegistros = () => _limiteEnv('CRON_RELATORIOS_MAX_REGISTROS', MAX_REGISTROS);
 const maxBytes = () => _limiteEnv('CRON_RELATORIOS_MAX_BYTES', MAX_BYTES);
+/**
+ * Erro específico dos DADOS de uma configuração (SQLSTATE classe 22 = data
+ * exception, 23 = integridade). Só esses são isolados; conexão, permissão,
+ * schema, recursos e erros de código continuam derrubando a chamada (500).
+ */
+function _erroDeConfig(erro) {
+  const codigo = String((erro && ((erro.original && erro.original.code) || (erro.parent && erro.parent.code))) || '');
+  return /^2[23][0-9A-Z]{3}$/.test(codigo) ? codigo : null;
+}
+
 function prazoMin() {
   const valor = Number.parseInt(process.env.CRON_RELATORIOS_PRAZO_MIN, 10);
   return Number.isInteger(valor) && valor >= 5 && valor <= 60 ? valor : PRAZO_PADRAO_MIN;
@@ -492,22 +504,34 @@ async function _proximoTrabalho(local) {
   for (let tentativa = 0; tentativa < MAX_TENTATIVAS_RESERVA; tentativa += 1) {
     const trabalho = await _reservarUm();
     if (!trabalho) return null;
-    const ctx = await _contextoTrabalho(trabalho);
-    const relatorio = ctx ? normalizarRelatorio(ctx.relatorio) : null;
-    const email = ctx ? normalizarEmail(ctx.destinatario_email) : null;
-    // Revalida no momento do envio: condomínio ativo, destinatário ainda ativo,
-    // do mesmo condomínio/configuração e com o mesmo e-mail normalizado.
-    const destinatarioOk = ctx && ctx.condominio_ativo && ctx.destinatario_ativo !== false
-      && Number(ctx.destinatario_condominio) === Number(trabalho.id_condominio)
-      && Number(ctx.destinatario_config) === Number(ctx.id_rel_config)
-      && email && digestDestinatario(email) === trabalho.destinatario_digest;
-    if (!relatorio || !destinatarioOk) {
-      await _falharTrabalho(Number(trabalho.id), ctx && !ctx.condominio_ativo ? 'CONDOMINIO_INATIVO' : 'DESTINATARIO_INVALIDO', local);
+    let ctx;
+    let relatorio;
+    let email;
+    let registros;
+    try {
+      ctx = await _contextoTrabalho(trabalho);
+      relatorio = ctx ? normalizarRelatorio(ctx.relatorio) : null;
+      email = ctx ? normalizarEmail(ctx.destinatario_email) : null;
+      // Revalida no momento do envio: condomínio ativo, destinatário ainda ativo,
+      // do mesmo condomínio/configuração e com o mesmo e-mail normalizado.
+      const destinatarioOk = ctx && ctx.condominio_ativo && ctx.destinatario_ativo !== false
+        && Number(ctx.destinatario_condominio) === Number(trabalho.id_condominio)
+        && Number(ctx.destinatario_config) === Number(ctx.id_rel_config)
+        && email && digestDestinatario(email) === trabalho.destinatario_digest;
+      if (!relatorio || !destinatarioOk) {
+        await _falharTrabalho(Number(trabalho.id), ctx && !ctx.condominio_ativo ? 'CONDOMINIO_INATIVO' : 'DESTINATARIO_INVALIDO', local);
+        continue;
+      }
+      const filtro = { idCondominio: Number(trabalho.id_condominio), periodoInicio: ctx.periodo_inicio, periodoFim: ctx.periodo_fim, hoje: local.data };
+      registros = await dados.listarRegistros(relatorio, filtro, maxRegistros());
+    } catch (erro) {
+      const sqlstate = _erroDeConfig(erro);
+      if (!sqlstate) throw erro;
+      // Erro nos dados desta configuração: encerra SÓ este trabalho (nada foi enviado) e segue.
+      console.error(`[cron:${ROTINA}] trabalho=${Number(trabalho.id)} falhou por dados (SQLSTATE ${sqlstate})`);
+      await _falharTrabalho(Number(trabalho.id), 'ERRO_DADOS_RELATORIO', local);
       continue;
     }
-
-    const filtro = { idCondominio: Number(trabalho.id_condominio), periodoInicio: ctx.periodo_inicio, periodoFim: ctx.periodo_fim, hoje: local.data };
-    const registros = await dados.listarRegistros(relatorio, filtro, maxRegistros());
     if (registros.length === 0) {
       await _encerrarSemEnvio(Number(trabalho.id_ocorrencia), 'sem_dados', local);
       continue;
@@ -566,7 +590,18 @@ async function executar({ simular = false, agora = new Date() } = {}) {
   const avaliados = [];
   let materializadas = 0;
   for (const config of configs) {
-    const { resumo, materializou } = await _avaliarConfig(config, destinatarios, local, comp, { simular });
+    let avaliacao;
+    try {
+      avaliacao = await _avaliarConfig(config, destinatarios, local, comp, { simular });
+    } catch (erro) {
+      const sqlstate = _erroDeConfig(erro);
+      if (!sqlstate) throw erro;
+      // Erro nos dados desta configuração: nada materializado (rollback); as demais seguem
+      // e a próxima chamada da mesma hora tenta de novo.
+      console.error(`[cron:${ROTINA}] config=${Number(config.id)} ignorada nesta chamada (SQLSTATE ${sqlstate})`);
+      continue;
+    }
+    const { resumo, materializou } = avaliacao;
     avaliados.push(resumo);
     if (materializou) materializadas += 1;
   }
@@ -657,5 +692,5 @@ module.exports = {
   ErroResultado,
   ROTINA,
   STATUS_RESULTADO,
-  _internos: { agoraLocal, ultimoDia, normalizarRelatorio, horaConfigurada, elegivel, competencia, periodo, assunto, classificarDestinatarios, competenciaInicial, maxRegistros, maxBytes, prazoMin }
+  _internos: { agoraLocal, ultimoDia, normalizarRelatorio, horaConfigurada, elegivel, competencia, periodo, assunto, classificarDestinatarios, competenciaInicial, maxRegistros, maxBytes, prazoMin, erroDeConfig: _erroDeConfig }
 };

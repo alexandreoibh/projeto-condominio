@@ -188,3 +188,28 @@ describe('simulação (fakeDb)', () => {
     expect(r).toMatchObject({ competencia: '2026-11-01', competencia_permitida: false, elegiveis: [] });
   });
 });
+
+describe('limites e isolamento por configuração', () => {
+  const { maxRegistros, erroDeConfig } = rotina._internos;
+  afterEach(() => { delete process.env.CRON_RELATORIOS_MAX_REGISTROS; });
+
+  test('teto padrão de 500 registros (Dompdf/512M); a env só reduz', () => {
+    expect(maxRegistros()).toBe(500);
+    process.env.CRON_RELATORIOS_MAX_REGISTROS = '100';
+    expect(maxRegistros()).toBe(100);
+    process.env.CRON_RELATORIOS_MAX_REGISTROS = '1000';
+    expect(maxRegistros()).toBe(500);
+    process.env.CRON_RELATORIOS_MAX_REGISTROS = 'abc';
+    expect(maxRegistros()).toBe(500);
+  });
+
+  test('só SQLSTATE das classes 22 (dados) e 23 (integridade) são isolados', () => {
+    expect(erroDeConfig({ original: { code: '22P02' } })).toBe('22P02');
+    expect(erroDeConfig({ parent: { code: '23505' } })).toBe('23505');
+    expect(erroDeConfig({ original: { code: '22008' }, parent: { code: '42501' } })).toBe('22008');
+    for (const erro of [{ original: { code: '42501' } }, { parent: { code: '08006' } }, { original: { code: '53200' } },
+      { original: { code: '42P01' } }, new TypeError('x'), undefined, null, { code: '22P02' }]) {
+      expect(erroDeConfig(erro)).toBeNull();
+    }
+  });
+});

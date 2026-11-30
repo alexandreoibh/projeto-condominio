@@ -300,6 +300,48 @@ descrever('relatórios automáticos em PostgreSQL real', () => {
     }
   });
 
+  test('erro de dados (SQLSTATE 22/23) isola só a configuração ou o trabalho; o resto continua 500', async () => {
+    const erroSql = (code) => Object.assign(new Error(`erro simulado ${code}`), { original: { code } });
+    await admin.query(`DELETE FROM ${S}.tb_rel_envio_ocorrencia; DELETE FROM ${S}.tb_sgw_rel_envio_log`);
+
+    // Configuração: a contagem da config 1 falha; as demais (3, 4, 5) materializam na mesma chamada.
+    const contar = jest.spyOn(dados, 'contarRegistros').mockRejectedValueOnce(erroSql('22P02'));
+    try {
+      const r = await rotina.executar({ agora: AS_17_40 });
+      expect(r.materializadas).toBe(3);
+      expect(r.trabalho && r.trabalho.condominio.id).toBe(4);
+      expect((await q(`SELECT id_rel_config FROM ${S}.tb_rel_envio_ocorrencia ORDER BY id_rel_config`)).map((x) => x.id_rel_config)).toEqual([3, 4, 5]);
+    } finally {
+      contar.mockRestore();
+    }
+    // A próxima chamada da mesma hora tenta de novo.
+    expect((await rotina.executar({ agora: AS_17_40 })).materializadas).toBe(1);
+
+    // Trabalho: a leitura dos registros falha; ele vira falha ERRO_DADOS_RELATORIO e o próximo é entregue.
+    await admin.query(`DELETE FROM ${S}.tb_rel_envio_ocorrencia; DELETE FROM ${S}.tb_sgw_rel_envio_log`);
+    const listar = jest.spyOn(dados, 'listarRegistros').mockRejectedValueOnce(erroSql('22008'));
+    try {
+      const r = await rotina.executar({ agora: AS_17_40 });
+      const falhos = (await trabalhos()).filter((t) => t.status === 'falha');
+      expect(falhos).toHaveLength(1);
+      expect(falhos[0].codigo).toBe('ERRO_DADOS_RELATORIO');
+      expect(r.trabalho).not.toBeNull();
+      expect(r.trabalho.id).not.toBe(Number(falhos[0].id));
+    } finally {
+      listar.mockRestore();
+    }
+
+    // Permissão, conexão etc. não são isolados.
+    await admin.query(`DELETE FROM ${S}.tb_rel_envio_ocorrencia; DELETE FROM ${S}.tb_sgw_rel_envio_log`);
+    const negado = jest.spyOn(dados, 'contarRegistros').mockRejectedValueOnce(erroSql('42501'));
+    try {
+      await expect(rotina.executar({ agora: AS_17_40 })).rejects.toThrow(/42501/);
+    } finally {
+      negado.mockRestore();
+    }
+    await admin.query(`DELETE FROM ${S}.tb_rel_envio_ocorrencia; DELETE FROM ${S}.tb_sgw_rel_envio_log`);
+  });
+
   test('retenção de 12 meses não toca o histórico legado', async () => {
     const logs = await contar('tb_sgw_rel_envio_log');
     await admin.query(`INSERT INTO ${S}.tb_rel_envio_ocorrencia (id_condominio,id_rel_config,relatorio,competencia,status,created_at) VALUES (3,99,'consumo','2025-10-01','concluida', now() - interval '13 months')`);

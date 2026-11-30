@@ -65,7 +65,7 @@ Os nomes são os mesmos que o cron legado recebia, para reaproveitar `apply_modu
 
 - **Reserva:** já vem filtrada pelo backend, só com as concluídas (`descricao_status = "Concluido"`). O PHP **não** deve refiltrar nem rederivar o status.
 - **Valores:** numéricos chegam como string decimal (`"150.00"`) e datas em ISO 8601, como antes.
-- **Limites:** até 5.000 registros e 2 MiB de JSON (UTF-8) por trabalho. Acima disso, nada é enviado (veja os estados).
+- **Limites:** até 500 registros e 2 MiB de JSON (UTF-8) por trabalho. Acima disso, nada é enviado (veja os estados). O teto de 500 vem da homologação: o Dompdf do worker (memory_limit 512M) morre com cerca de 1.000 linhas, e 500 usam ~256 MB e ~13 s de PDF. `CRON_RELATORIOS_MAX_REGISTROS` só reduz esse teto.
 
 ### Simulação (`"simular": true`)
 É só leitura: não reserva, não grava histórico, não expira, não limpa. Não devolve token nem e-mails.
@@ -126,7 +126,7 @@ Os nomes são os mesmos que o cron legado recebia, para reaproveitar `apply_modu
 | `aberta` | Trabalhos por destinatário em andamento | — |
 | `concluida` | Todos os trabalhos finalizados | `sucesso` se todos tiveram sucesso; senão `falha` com as contagens |
 | `sem_dados` | Nada no período | `falha` — "Nao ha dados…" / "Nao ha reservas concluidas…" (igual ao legado) |
-| `excede_limite` | Mais de 5.000 registros ou 2 MiB | `falha` — "…excede o limite…; nao enviado." |
+| `excede_limite` | Mais de 500 registros ou 2 MiB | `falha` — "…excede o limite…; nao enviado." |
 | `sem_destinatario` | Nenhum destinatário válido | `falha` — "Nenhum e-mail destinatario valido no agendamento." |
 | `nao_suportado` | Relatório fora de consumo/reserva | `falha` — "Relatorio nao suportado para execucao automatica." |
 
@@ -138,10 +138,17 @@ Os nomes são os mesmos que o cron legado recebia, para reaproveitar `apply_modu
 | `indeterminado` + `RESERVA_EXPIRADA` | Prazo vencido sem confirmação, **sem reenvio** |
 | `falha` + `NAO_PROCESSADO_NO_PRAZO` | Não foi reservado em até 6 h |
 | `falha` + `DESTINATARIO_INVALIDO` / `CONDOMINIO_INATIVO` / `SEM_DADOS` / `EXCEDE_LIMITE` | Detectado na reserva |
+| `falha` + `ERRO_DADOS_RELATORIO` | Erro nos dados ao montar o pacote (SQLSTATE 22/23); nada enviado |
 
 - O histórico legado é gravado **uma vez por ocorrência**, na mesma transação da conclusão.
 - `data_envio` usa a hora local de São Paulo, como o legado.
 - O histórico existente nunca é alterado.
+
+### Isolamento de erro por configuração
+- Um erro de **dados** (SQLSTATE classe 22 ou 23) atinge só a configuração ou o trabalho em que ocorreu:
+  - na avaliação, a configuração é ignorada nesta chamada (nada é materializado) e as demais seguem; a próxima chamada da mesma hora tenta de novo;
+  - na montagem do pacote, o trabalho vira `falha` + `ERRO_DADOS_RELATORIO` e o próximo é reservado.
+- Qualquer outro erro (conexão, permissão, schema, recursos, código) continua devolvendo 500 para a chamada inteira.
 
 ## Idempotência e concorrência
 - **Unicidade:**
