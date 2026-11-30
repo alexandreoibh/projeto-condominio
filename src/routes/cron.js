@@ -7,11 +7,11 @@
 // Rotinas reservadas (sem rota até sua implementação):
 //   POST /lembrete-manutencao-rotina  (CRON_SERVICE_KEY_LEMBRETE_MANUTENCAO)
 //   POST /lembrete-reserva-amanha     (CRON_SERVICE_KEY_LEMBRETE_RESERVA)
-//   POST /relatorios-automaticos      (CRON_SERVICE_KEY_RELATORIOS)
 
 const express = require('express');
 const { criarCronServiceGuard } = require('../helpers/cronServiceGuard');
 const lembreteAprovacaoPendente = require('../task/cron/lembreteAprovacaoPendente');
+const relatoriosAutomaticos = require('../task/cron/relatoriosAutomaticos');
 
 const router = express.Router();
 
@@ -51,5 +51,50 @@ router.post(
     }
   }
 );
+
+// ------------------------------------------------- relatórios automáticos
+// Worker PHP: pede UM trabalho por vez e confirma o resultado com o token do
+// trabalho. O cliente nunca informa condomínio, destinatário, período, filtros
+// nem conteúdo do relatório: tudo vem da reserva feita pelo backend.
+const guardaRelatorios = criarCronServiceGuard('relatorios');
+const _chavesSomente = (corpo, permitidas) => corpo && typeof corpo === 'object' && !Array.isArray(corpo)
+  && Object.keys(corpo).every((campo) => permitidas.includes(campo));
+
+router.post('/relatorios-automaticos', guardaRelatorios, async (req, res) => {
+  const corpo = req.body === undefined || req.body === null ? {} : req.body;
+  if (!_chavesSomente(corpo, ['simular']) || (corpo.simular !== undefined && typeof corpo.simular !== 'boolean')) {
+    return res.status(400).json({ message: 'Parâmetros inválidos. Aceito apenas: simular (boolean).' });
+  }
+  try {
+    return res.status(200).json(await relatoriosAutomaticos.executar({ simular: corpo.simular === true }));
+  } catch (erro) {
+    console.error(`[cron:relatorios] falha na execução (${erro && erro.name ? erro.name : 'erro'})`);
+    return res.status(500).json({ message: 'Falha ao processar relatórios automáticos.', rotina: 'relatorios' });
+  }
+});
+
+router.post('/relatorios-automaticos/resultado', guardaRelatorios, async (req, res) => {
+  const corpo = req.body;
+  const valido = _chavesSomente(corpo, ['id_trabalho', 'token', 'status', 'codigo'])
+    && Number.isSafeInteger(corpo.id_trabalho) && corpo.id_trabalho > 0
+    && typeof corpo.token === 'string' && /^[A-Za-z0-9_-]{43}$/.test(corpo.token)
+    && relatoriosAutomaticos.STATUS_RESULTADO.has(corpo.status)
+    && (corpo.codigo === undefined || corpo.codigo === null || (typeof corpo.codigo === 'string' && /^[A-Z0-9_]{1,60}$/.test(corpo.codigo)));
+  if (!valido) {
+    return res.status(400).json({ message: 'Parâmetros inválidos.', codigo: 'parametros_invalidos' });
+  }
+  try {
+    const resultado = await relatoriosAutomaticos.registrarResultado({
+      id_trabalho: corpo.id_trabalho, token: corpo.token, status: corpo.status, codigo: corpo.codigo || null
+    });
+    return res.status(200).json(resultado);
+  } catch (erro) {
+    if (erro instanceof relatoriosAutomaticos.ErroResultado) {
+      return res.status(erro.status).json({ codigo: erro.codigo });
+    }
+    console.error(`[cron:relatorios] falha ao registrar resultado (${erro && erro.name ? erro.name : 'erro'})`);
+    return res.status(500).json({ message: 'Falha ao registrar resultado.', codigo: 'erro_interno' });
+  }
+});
 
 module.exports = router;
