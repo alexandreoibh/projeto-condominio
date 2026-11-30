@@ -356,3 +356,123 @@ describe('lembrete de aprovação pendente', () => {
     expect(brl(null)).toBeNull();
   });
 });
+
+// ------------------------------------------- correção pós-homologação (limites)
+describe('payload dentro de 300 pedidos e 128 KiB; link alinhado ao PHP; cursor sempre avança', () => {
+  const { montarPayload, _ajustarAoLimite } = rotina._internos;
+  const { linkValido, PAYLOAD_MAX_BYTES } = require('../src/helpers/templatesFila');
+  const bytes = (v) => Buffer.byteLength(JSON.stringify(v), 'utf8');
+  const longo = (i) => pedido(1, {
+    morador_nome: `${i} ${'Conceição Aparecida Guimarães '.repeat(5)}`.slice(0, 150),
+    espaco_nome: `${'Salão de Convenções Panorâmico ção '.repeat(5)}`.slice(0, 150),
+    apartamento: String(1000 + i),
+    taxa_reserva: '1234.56',
+    custo_limpeza: '78.90'
+  });
+
+  test('300 pedidos longos multibyte: cabe em 128 KiB, mais antigos primeiro, omitidos corretos e aceito', () => {
+    const lista = Array.from({ length: 300 }, (_, i) => longo(i));
+    const p = montarPayload({ nome: 'Residencial Ação & Coração', escrita_bloco: 'Bloco' }, lista, 300);
+    expect(bytes(p)).toBeLessThanOrEqual(PAYLOAD_MAX_BYTES);
+    expect(p.pedidos.length).toBeLessThan(300);
+    expect(p.pedidos.length).toBeGreaterThan(150);
+    expect(p.pedidos.length + p.pedidos_omitidos).toBe(p.total_pendentes);
+    expect(p.total_pendentes).toBe(300);
+    expect(p.pedidos.map((x) => x.apartamento)).toEqual(lista.slice(0, p.pedidos.length).map((x) => x.apartamento));
+    expect(validarAprovacaoPendente(p)).toBeTruthy();
+    // Máximo: o limite exato do teste seguinte prova que mais um pedido não caberia.
+  });
+
+  test('305 pedidos longos: omitidos somam o corte por quantidade (300) e por tamanho', () => {
+    const lista = Array.from({ length: 305 }, (_, i) => longo(i));
+    const p = montarPayload({ nome: 'Grande' }, lista, 305);
+    expect(p.total_pendentes).toBe(305);
+    expect(p.pedidos_omitidos).toBe(305 - p.pedidos.length);
+    expect(p.pedidos_omitidos).toBeGreaterThan(5);
+    expect(bytes(p)).toBeLessThanOrEqual(PAYLOAD_MAX_BYTES);
+  });
+
+  test('limite exato e um byte abaixo (medição igual a Buffer.byteLength(JSON.stringify))', () => {
+    const base = montarPayload({ nome: 'Ed. Ação' }, Array.from({ length: 40 }, (_, i) => longo(i)), 40);
+    expect(base.pedidos).toHaveLength(40); // pequeno: sem corte
+    for (const k of [1, 9, 10, 39]) {
+      const exato = bytes({ ...base, pedidos: base.pedidos.slice(0, k), pedidos_omitidos: 40 - k });
+      const noLimite = _ajustarAoLimite(base, exato);
+      expect(noLimite.pedidos).toHaveLength(k);
+      expect(bytes(noLimite)).toBe(exato);
+      const abaixo = _ajustarAoLimite(base, exato - 1);
+      expect(abaixo.pedidos).toHaveLength(Math.max(k - 1, 1));
+      expect(abaixo.pedidos.length + abaixo.pedidos_omitidos).toBe(40);
+    }
+  });
+
+  test('pedidos curtos: nenhum corte por tamanho (regressão)', () => {
+    const p = montarPayload({ nome: 'A' }, Array.from({ length: 300 }, () => pedido(1)), 300);
+    expect(p.pedidos).toHaveLength(300);
+    expect(p.pedidos_omitidos).toBe(0);
+  });
+
+  test('enfileira o payload reduzido (antes: falha diária) via rota', async () => {
+    const { fila } = instalarMundo({
+      condominios: [{ id: 999, nome: 'Residencial Limite' }],
+      pendencias: Array.from({ length: 305 }, (_, i) => ({ ...longo(i), id_condominio: 999 })),
+      usuarios: [sindico(10, 999, 'a@a.com')]
+    });
+    const res = await disparar();
+    expect(res.body).toMatchObject({ mensagens_enfileiradas: 1, falhas: 0 });
+    expect(bytes(fila[0].payload)).toBeLessThanOrEqual(PAYLOAD_MAX_BYTES);
+    expect(fila[0].assunto).toContain('305 pedido(s)');
+  });
+
+  test.each([
+    'https://emorador.com.br:443/aprovacao', 'https://emorador.com.br:8443/aprovacao', 'https://emorador.com.br/aprovacao?x=1',
+    'https://emorador.com.br/aprovacao#f', 'https://user@emorador.com.br/aprovacao', 'https://u:p@emorador.com.br/aprovacao',
+    'https://emorador.com.br/aprovacao/', 'https://emorador.com.br/outro', 'http://emorador.com.br/aprovacao',
+    'https://evil.example/aprovacao', 'https://emorador.com.br/aprovacao ', 'javascript:alert(1)'
+  ])('link incompatível recusado: %s', (link) => {
+    expect(linkValido(link)).toBe(false);
+  });
+
+  test('link exato aceito; APP_BASE_URL com porta/usuário cai no padrão; query/fragmento ignorados', () => {
+    expect(linkValido('https://emorador.com.br/aprovacao')).toBe(true);
+    const { linkAprovacao } = require('../src/helpers/templatesFila');
+    process.env.APP_BASE_URL = 'https://homolog.emorador.com.br:8443';
+    expect(linkAprovacao()).toBe('https://emorador.com.br/aprovacao');
+    process.env.APP_BASE_URL = 'https://user@homolog.emorador.com.br';
+    expect(linkAprovacao()).toBe('https://emorador.com.br/aprovacao');
+    process.env.APP_BASE_URL = 'https://Homolog.emorador.com.br/app/?x=1#y';
+    expect(linkAprovacao()).toBe('https://homolog.emorador.com.br/aprovacao');
+    expect(linkValido('https://homolog.emorador.com.br/aprovacao')).toBe(true);
+  });
+
+  test('cursor sempre avança mesmo com o orçamento já estourado no início (sem laço infinito)', async () => {
+    const condominios = Array.from({ length: 7 }, (_, i) => ({ id: (i + 1) * 10, nome: `C${i}` }));
+    const { fila } = instalarMundo({
+      condominios,
+      pendencias: condominios.map((c) => pedido(c.id)),
+      usuarios: condominios.map((c) => sindico(c.id + 1, c.id, `s${c.id}@x.com`))
+    });
+    const agoraReal = Date.now;
+    let relogio = agoraReal();
+    Date.now = () => { relogio += 60000; return relogio; }; // cada leitura "passa" 1 minuto
+    const cursores = [];
+    let res;
+    let cursor = 0;
+    try {
+      do {
+        res = await disparar(cursor ? { cursor } : {});
+        expect(res.status).toBe(200);
+        if (!res.body.completo) {
+          expect(res.body.proximo_cursor).toBeGreaterThan(cursor);
+          cursores.push(res.body.proximo_cursor);
+          cursor = res.body.proximo_cursor;
+        }
+      } while (!res.body.completo && cursores.length < 20);
+    } finally {
+      Date.now = agoraReal;
+    }
+    expect(res.body.completo).toBe(true);
+    expect(new Set(cursores).size).toBe(cursores.length);
+    expect(fila.map((m) => m.id_condominio).sort((a, b) => a - b)).toEqual(condominios.map((c) => c.id));
+  });
+});

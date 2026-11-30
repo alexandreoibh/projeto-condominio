@@ -55,6 +55,8 @@ Corpo de 200 (sem dados pessoais):
 ```
 
 - **`completo: false`**: o orçamento de tempo acabou (`CRON_TEMPO_MAX_MS`, padrão de 20 s). O cron deve chamar de novo com `{ "cursor": <proximo_cursor> }` até receber `completo: true`. Repetir é seguro por causa da deduplicação. Nenhum condomínio é pulado em silêncio.
+  - **Progresso garantido:** cada chamada conclui pelo menos um condomínio antes de respeitar o orçamento. Com `completo: false`, `proximo_cursor` é sempre **maior** que o cursor enviado, então não há cursor repetido nem laço infinito.
+  - O tempo pode passar do orçamento em no máximo um lote de consultas mais um condomínio.
 - **`simular: true`**: só faz leitura. Não grava na fila, na deduplicação nem na retenção, e informa `mensagens_previstas`.
 - **`falhas`**: soma condomínios cujo lote não pôde ser consultado e destinatários que não puderam ser enfileirados.
 
@@ -123,8 +125,8 @@ O backend recusa qualquer campo a mais ou a menos.
 | `condominio_nome` | string | 1–200 caracteres |
 | `total_pendentes` | inteiro | ≥ 1 |
 | `pedidos_omitidos` | inteiro | ≥ 0; `pedidos.length + pedidos_omitidos = total_pendentes` |
-| `link` | string | `https://`, host `emorador.com.br` ou o de `APP_BASE_URL` (https) |
-| `pedidos` | array | 1–300 itens, os mais antigos primeiro |
+| `link` | string | exatamente `https://<host>/aprovacao`: host `emorador.com.br` ou o de `APP_BASE_URL` (https, sem porta e sem usuário/senha); sem porta, query, fragmento, credenciais ou barra final |
+| `pedidos` | array | 1–300 itens, os mais antigos primeiro. O backend mantém o **maior prefixo** que faz `dados` caber em 128 KiB (bytes UTF-8 de `JSON.stringify`); o restante entra em `pedidos_omitidos` (ex.: 300 pedidos com nomes de 150 caracteres → 237 exibidos e 63 omitidos) |
 
 | Campo do pedido | Tipo | Regra |
 |---|---|---|

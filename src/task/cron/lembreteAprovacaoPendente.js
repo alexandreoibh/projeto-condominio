@@ -23,7 +23,7 @@ const crypto = require('crypto');
 const { QueryTypes } = require('sequelize');
 const postgres = require('../../database/postgres');
 const { getJwtSecret } = require('../../helpers/segredos');
-const { textoSeguro, linkAprovacao, validarAprovacaoPendente, MAX_PEDIDOS } = require('../../helpers/templatesFila');
+const { textoSeguro, linkAprovacao, validarAprovacaoPendente, MAX_PEDIDOS, PAYLOAD_MAX_BYTES } = require('../../helpers/templatesFila');
 
 const ROTINA = 'lembrete_aprovacao';
 const MODULO_FILA = 'cron_aprovacao_pendente';
@@ -84,14 +84,45 @@ function montarPayload(condominio, pedidos, total) {
     data_solicitacao: /^\d{2}\/\d{2}\/\d{4}$/.test(p.data_solicitacao || '') ? p.data_solicitacao : null,
     data_evento: p.data_evento
   }));
-  return {
+  return _ajustarAoLimite({
     versao: 1,
     condominio_nome: textoSeguro(condominio.nome, 200) || 'Condomínio',
     total_pendentes: total,
     pedidos_omitidos: total - itens.length,
     link: linkAprovacao(),
     pedidos: itens
-  };
+  });
+}
+
+const _bytes = (valor) => Buffer.byteLength(JSON.stringify(valor), 'utf8');
+
+// Mantém o MAIOR prefixo de pedidos (mais antigos primeiro) cujo payload
+// completo caiba em `limite` bytes UTF-8 de JSON.stringify — o mesmo critério
+// do validador e do PHP. Sem serializar o payload a cada tentativa: mede a
+// base uma vez e cada item uma vez; o tamanho com n itens é
+//   base + Σ itens[0..n-1] + (n-1 vírgulas) + (dígitos(total-n) - 1),
+// pois a base é medida com pedidos [] e pedidos_omitidos 0 (1 dígito).
+// pedidos.length + pedidos_omitidos = total_pendentes sempre.
+function _ajustarAoLimite(payload, limite = PAYLOAD_MAX_BYTES) {
+  const itens = payload.pedidos;
+  const total = payload.total_pendentes;
+  const base = _bytes({ ...payload, pedidos: [], pedidos_omitidos: 0 });
+  let soma = 0;
+  let n = 0;
+  for (let i = 0; i < itens.length; i += 1) {
+    const candidato = soma + _bytes(itens[i]) + (i > 0 ? 1 : 0);
+    if (base + candidato + String(total - (i + 1)).length - 1 > limite) break;
+    soma = candidato;
+    n = i + 1;
+  }
+  n = Math.max(n, 1); // o contrato exige ao menos 1 pedido (um item sozinho é sempre pequeno)
+  let final = { ...payload, pedidos: itens.slice(0, n), pedidos_omitidos: total - n };
+  // Conferência real (uma serialização); só repete se a conta divergir.
+  while (final.pedidos.length > 1 && _bytes(final) > limite) {
+    n -= 1;
+    final = { ...payload, pedidos: itens.slice(0, n), pedidos_omitidos: total - n };
+  }
+  return final;
 }
 
 function assunto(total, condominioNome) {
@@ -263,11 +294,18 @@ async function executar({ simular = false, cursor = 0, agora = new Date() } = {}
   };
 
   let posicao = Number(cursor) || 0;
+  // Progresso garantido: o orçamento de tempo só interrompe depois de concluir
+  // ao menos um condomínio NESTA chamada. Assim, com completo:false, o
+  // proximo_cursor é sempre maior que o recebido (o PHP recusa cursor
+  // repetido) e não há laço infinito. Excesso máximo: um lote de consultas +
+  // um condomínio.
+  const cursorInicial = posicao;
+  const estourou = () => posicao > cursorInicial && Date.now() - inicio >= limiteMs;
 
   // Erro ao listar condomínios é erro de consulta (não "sem pendências"):
   // propaga para a rota responder 500 com o cursor atual.
   for (;;) {
-    if (Date.now() - inicio >= limiteMs) {
+    if (estourou()) {
       resumo.proximo_cursor = posicao;
       break;
     }
@@ -296,7 +334,7 @@ async function executar({ simular = false, cursor = 0, agora = new Date() } = {}
 
     let interrompido = false;
     for (const condominio of condominios) {
-      if (Date.now() - inicio >= limiteMs) { interrompido = true; break; }
+      if (estourou()) { interrompido = true; break; }
       const idCondominio = Number(condominio.id);
       resumo.condominios_avaliados += 1;
 
@@ -375,5 +413,5 @@ module.exports = {
   MODULO_FILA,
   LOTE_CONDOMINIOS,
   STATUS_PENDENTES,
-  _internos: { dataLocalHoje, normalizarEmail, digestDestinatario, brl, montarPayload, assunto }
+  _internos: { dataLocalHoje, normalizarEmail, digestDestinatario, brl, montarPayload, assunto, _ajustarAoLimite }
 };

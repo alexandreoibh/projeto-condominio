@@ -22,27 +22,51 @@ function textoSeguro(valor, max) {
   return limpo ? limpo.slice(0, max) : null;
 }
 
-// Link do botão: APP_BASE_URL só se for https e válido; senão o padrão.
-function linkAprovacao() {
+// Host de APP_BASE_URL, pela MESMA regra do PHP (aprovacao_pendente_trusted_hosts):
+// só https, sem usuário/senha, sem porta e hostname simples. Senão, null.
+function _hostBaseConfiavel() {
   const base = String(process.env.APP_BASE_URL || '').trim();
-  if (base) {
-    try {
-      const url = new URL('/aprovacao', base);
-      if (url.protocol === 'https:' && !url.username && !url.password) return url.toString();
-    } catch (_) {
-      // inválido: usa o padrão
-    }
+  if (!base) return null;
+  try {
+    const url = new URL(base);
+    if (url.protocol !== 'https:' || url.username || url.password || url.port) return null;
+    if (!/^[a-z0-9.-]+$/i.test(url.hostname)) return null;
+    return url.hostname.toLowerCase();
+  } catch (_) {
+    return null;
   }
-  return LINK_PADRAO;
+}
+
+// Link do botão: sempre https://<host>/aprovacao (sem porta, query ou
+// fragmento); host de APP_BASE_URL só se confiável, senão o padrão.
+function linkAprovacao() {
+  const host = _hostBaseConfiavel();
+  return host ? `https://${host}/aprovacao` : LINK_PADRAO;
 }
 
 function _hostsPermitidos() {
   const hosts = new Set([HOST_PADRAO]);
-  try {
-    const url = new URL(linkAprovacao());
-    hosts.add(url.host);
-  } catch (_) { /* padrão já incluso */ }
+  const host = _hostBaseConfiavel();
+  if (host) hosts.add(host);
   return hosts;
+}
+
+// Mesma regra do PHP (aprovacao_pendente_link_ok): https, host confiável, sem
+// usuário/senha/porta/query/fragmento, caminho exatamente /aprovacao. href
+// idêntico ao texto recusa ":443", barra final ou espaços que o URL
+// normalizaria e o parse_url do PHP enxergaria.
+function linkValido(link) {
+  if (typeof link !== 'string' || link.length > 300 || /[\s\u0000-\u001f\u007f-\u009f]/.test(link)) return false;
+  try {
+    const url = new URL(link);
+    return url.href === link
+      && url.protocol === 'https:'
+      && !url.username && !url.password && !url.port && !url.search && !url.hash
+      && url.pathname === '/aprovacao'
+      && _hostsPermitidos().has(url.hostname.toLowerCase());
+  } catch (_) {
+    return false;
+  }
 }
 
 const RE_DATA = /^\d{2}\/\d{2}\/\d{4}$/;
@@ -98,13 +122,7 @@ function validarAprovacaoPendente(payload) {
   if (!Array.isArray(dados.pedidos) || dados.pedidos.length < 1 || dados.pedidos.length > MAX_PEDIDOS) return false;
   if (dados.pedidos.length + dados.pedidos_omitidos !== dados.total_pendentes) return false;
   if (!dados.pedidos.every(_pedidoValido)) return false;
-  if (typeof dados.link !== 'string' || dados.link.length > 300) return false;
-  try {
-    const url = new URL(dados.link);
-    if (url.protocol !== 'https:' || url.username || url.password || !_hostsPermitidos().has(url.host)) return false;
-  } catch (_) {
-    return false;
-  }
+  if (!linkValido(dados.link)) return false;
   return dados;
 }
 
@@ -134,6 +152,7 @@ module.exports = {
   validarAprovacaoPendente,
   textoSeguro,
   linkAprovacao,
+  linkValido,
   PAYLOAD_MAX_BYTES,
   MAX_PEDIDOS
 };
