@@ -13,6 +13,7 @@ const { whatsappHabilitado, enviarWhatsappFila } = require('../service/whatsappD
 const { despacharTelegram, enviarTelegramFila } = require('../service/telegramDispatchService');
 const { RESULTADO: RESULTADO_ENVIO, sanitizarErro } = require('../service/dispatchResultado');
 const { resolverTemplateFila } = require('../helpers/templatesFila');
+const { exigeRevalidacao: exigeRevalidacaoDestinatarioCron, emailAutorizado: emailDestinatarioCronAutorizado } = require('../helpers/destinatarioCron');
 const { waitUntil } = require('@vercel/functions');
 const { buildAvatarProxyUrl, buildConsumoImagemProxyUrl, buildDashboardImagemProxyUrl, getBlobReadToken, isAvatarProxyUrl, resolveBlobUrl, contentTypeImagemSegura, caminhoImagemValidoParaGravar } = require('../helpers/avatarProxy');
 const { normalizarCpf, cpfValido } = require('../helpers/cpf');
@@ -14707,6 +14708,16 @@ class CondominioController {
       return { falha: 'DESTINATARIO_NAO_ENCONTRADO_NO_CONDOMINIO' };
     }
 
+    // Lembretes dos crons (aprovação/manutenção): revalida no envio os mesmos
+    // critérios da seleção (ativo, perfil 3/4, condomínio ativo, e-mail
+    // válido). Perdeu a autorização → falha definitiva, sem envio. Demais
+    // módulos: inalterados.
+    let emailCron;
+    if (exigeRevalidacaoDestinatarioCron(item.modulo)) {
+      emailCron = await emailDestinatarioCronAutorizado(item);
+      if (!emailCron) return { falha: 'DESTINATARIO_NAO_AUTORIZADO' };
+    }
+
     if (item.tipo === 'whatsapp') {
       const telefone = this._normalizarTextoOuNull(destinatario.telefone);
       if (!telefone) return { falha: 'WHATSAPP_SEM_TELEFONE' };
@@ -14715,7 +14726,7 @@ class CondominioController {
     }
 
     if (item.tipo === 'email') {
-      const email = this._normalizarTextoOuNull(destinatario.email);
+      const email = emailCron || this._normalizarTextoOuNull(destinatario.email);
       if (!email) return { falha: 'EMAIL_SEM_ENDERECO' };
       // Payload estruturado (coluna aditiva, migration 20261130000001): só
       // módulos da allowlist de templatesFila, validados campo a campo; o

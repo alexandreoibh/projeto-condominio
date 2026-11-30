@@ -29,7 +29,7 @@ beforeEach(() => {
 afterAll(() => { process.env = ENV_ORIGINAL; });
 
 // ---------------------------------------------------------------- tabela fake
-function instalarFila({ itens = [], usuarios = [], falharFinalizacao = null } = {}) {
+function instalarFila({ itens = [], usuarios = [], falharFinalizacao = null, condominiosInativos = [], falharRevalidacao = false } = {}) {
   const fila = itens.map((item, idx) => ({
     status: 1,
     id_condominio: 1,
@@ -72,6 +72,15 @@ function instalarFila({ itens = [], usuarios = [], falharFinalizacao = null } = 
   on(/SELECT telefone, email, chat_id_telegram/, (r) => usuarios.filter(
     (u) => u.id === r.id && u.id_condominio === r.id_condominio
   ));
+  // Revalidação dos crons (helpers/destinatarioCron.js): mesmos filtros da SQL.
+  on(/JOIN "condominio-bh"\."tb-condominios" c\s+ON c\.id = tu\.id_condominio/, (r) => {
+    if (falharRevalidacao) throw new Error('conexão perdida com o banco');
+    return usuarios.filter((u) => u.id === r.id && u.id_condominio === r.id_condominio
+      && !condominiosInativos.includes(u.id_condominio)
+      && ['3', '4'].includes(String(u.tipo_perfil_id ?? '0'))
+      && ['ativo', 'Ativo'].includes(u.status || '')
+      && u.email);
+  });
   on(/tb_sgw_perfil/, () => []);
   on(/FROM "condominio-bh"\."tb-condominios" WHERE id = :id/, () => [{ nome: 'Condomínio Teste' }]);
 
@@ -87,7 +96,7 @@ function resposta(status, corpo) {
 }
 
 const USUARIOS = [
-  { id: 10, id_condominio: 1, telefone: '31999990000', email: 'morador@teste.local', chat_id_telegram: '555', nome: 'Ana' },
+  { id: 10, id_condominio: 1, telefone: '31999990000', email: 'morador@teste.local', chat_id_telegram: '555', nome: 'Ana', tipo_perfil_id: 3, status: 'ativo' },
   { id: 20, id_condominio: 2, telefone: '31988880000', email: 'outro@teste.local', chat_id_telegram: '777', nome: 'Bia' }
 ];
 
@@ -523,5 +532,99 @@ describe('e-mail com payload estruturado (coluna payload, migration 202611300000
     await processar();
     expect(emailService.enviarEmailFila).not.toHaveBeenCalled();
     expect(fila[0]).toMatchObject({ status: 3, falha: 'DESTINATARIO_NAO_ENCONTRADO_NO_CONDOMINIO' });
+  });
+});
+
+// ------------------------------------------- revalidação do destinatário (crons)
+describe('crons de lembrete: revalidação do destinatário no envio', () => {
+  const { montarMensagem } = require('../src/task/cron/lembreteManutencaoRotina')._internos;
+  const PAYLOADS = {
+    cron_aprovacao_pendente: {
+      versao: 1, condominio_nome: 'Ed. Alfa', total_pendentes: 1, pedidos_omitidos: 0, link: 'https://emorador.com.br/aprovacao',
+      pedidos: [{ unidade_rotulo: 'Bloco', bloco: 'A', apartamento: '101', morador_nome: 'Maria', espaco_nome: 'Salão',
+        taxa_reserva: null, custo_limpeza: null, data_solicitacao: '28/11/2026', data_evento: '05/12/2026' }]
+    },
+    cron_lembrete_manutencao: montarMensagem({
+      condominio_nome: 'Ed. Alfa', nome_rotina: 'Bombas', local_rotina: null, nome_tipo: null, fornecedor_nome: null,
+      data_prevista: '31/12/2026', marco_dias: 30
+    }).payload
+  };
+  const sindico = (extra = {}) => ({ id: 30, id_condominio: 1, email: 'Sindico@Alfa.Local ', nome: 'Sind', tipo_perfil_id: 3, status: 'ativo', ...extra });
+  const cenario = (modulo, usuario, opcoes = {}) => instalarFila({
+    itens: [{ id: 1, tipo: 'email', id_condominio: 1, id_usuario_destino: 30, modulo, assunto: 'Assunto', mensagem_bruta: 'texto', payload: PAYLOADS[modulo] }],
+    usuarios: usuario ? [usuario, ...USUARIOS] : USUARIOS,
+    ...opcoes
+  });
+  const MODULOS = Object.keys(PAYLOADS);
+
+  test.each(MODULOS)('%s: ativo e autorizado → envia ao e-mail atual normalizado (status 2)', async (modulo) => {
+    const { fila } = cenario(modulo, sindico());
+    await processar();
+    expect(emailService.enviarEmailFila).toHaveBeenCalledTimes(1);
+    expect(emailService.enviarEmailFila.mock.calls[0][0]).toMatchObject({ emails: ['sindico@alfa.local'], dados: PAYLOADS[modulo] });
+    expect(fila[0].status).toBe(2);
+  });
+
+  test.each(MODULOS)('%s: subsíndico (perfil 4) com status "Ativo" continua autorizado', async (modulo) => {
+    const { fila } = cenario(modulo, sindico({ tipo_perfil_id: 4, status: 'Ativo' }));
+    await processar();
+    expect(fila[0].status).toBe(2);
+  });
+
+  test.each([
+    ['desativado após o enfileiramento', { status: 'inativo' }, {}, 'DESTINATARIO_NAO_AUTORIZADO'],
+    ['perdeu o perfil autorizado', { tipo_perfil_id: 1 }, {}, 'DESTINATARIO_NAO_AUTORIZADO'],
+    ['perfil nulo', { tipo_perfil_id: null }, {}, 'DESTINATARIO_NAO_AUTORIZADO'],
+    ['condomínio desativado', {}, { condominiosInativos: [1] }, 'DESTINATARIO_NAO_AUTORIZADO'],
+    ['e-mail atual inválido', { email: 'nao-e-email' }, {}, 'DESTINATARIO_NAO_AUTORIZADO'],
+    ['e-mail removido', { email: '' }, {}, 'DESTINATARIO_NAO_AUTORIZADO'],
+    ['mudou de condomínio', { id_condominio: 2 }, {}, 'DESTINATARIO_NAO_ENCONTRADO_NO_CONDOMINIO'],
+    ['excluído', null, {}, 'DESTINATARIO_NAO_ENCONTRADO_NO_CONDOMINIO']
+  ])('%s → falha definitiva (3), sem envio e sem reenvio', async (_nome, mudanca, opcoes, codigo) => {
+    for (const modulo of MODULOS) {
+      emailService.enviarEmailFila.mockClear();
+      const log = jest.spyOn(console, 'error').mockImplementation(() => {});
+      const { fila } = cenario(modulo, mudanca === null ? null : sindico(mudanca), opcoes);
+      await processar();
+      await processar(); // status 3 é terminal
+      expect(emailService.enviarEmailFila).not.toHaveBeenCalled();
+      expect(fila[0]).toMatchObject({ status: 3, falha: codigo });
+      expect(log.mock.calls.flat().join(' ')).not.toMatch(/@/);
+      log.mockRestore();
+    }
+  });
+
+  test.each(MODULOS)('%s: autorizado que alterou o e-mail → envia ao e-mail NOVO', async (modulo) => {
+    const { fila } = cenario(modulo, sindico({ email: 'novo.email@alfa.local' }));
+    await processar();
+    expect(emailService.enviarEmailFila.mock.calls[0][0].emails).toEqual(['novo.email@alfa.local']);
+    expect(fila[0].status).toBe(2);
+  });
+
+  test.each(MODULOS)('%s: erro de banco na revalidação → 3 (ERRO_PREPARACAO), sem envio (fail closed)', async (modulo) => {
+    const log = jest.spyOn(console, 'error').mockImplementation(() => {});
+    const { fila } = cenario(modulo, sindico(), { falharRevalidacao: true });
+    await processar();
+    log.mockRestore();
+    expect(emailService.enviarEmailFila).not.toHaveBeenCalled();
+    expect(fila[0].status).toBe(3);
+    expect(fila[0].falha).toMatch(/^ERRO_PREPARACAO/);
+  });
+
+  test('regressão: demais módulos e canais não são revalidados (usuário inativo/sem perfil continua recebendo)', async () => {
+    const inativo = { id: 40, id_condominio: 1, telefone: '31977770000', email: 'morador2@teste.local', chat_id_telegram: '999', nome: 'Caio', tipo_perfil_id: 1, status: 'inativo' };
+    const { fila } = instalarFila({
+      itens: [
+        { id: 1, tipo: 'email', id_usuario_destino: 40, modulo: 'comunicado', assunto: 'A', mensagem_bruta: 'x' },
+        { id: 2, tipo: 'email', id_usuario_destino: 40, modulo: null, assunto: 'A', mensagem_bruta: 'x', payload: null },
+        { id: 3, tipo: 'telegram', id_usuario_destino: 40, modulo: 'comunicado', mensagem_bruta: 'x' }
+      ],
+      usuarios: [inativo]
+    });
+    await processar();
+    expect(fila.map((l) => l.status)).toEqual([2, 2, 2]);
+    expect(emailService.enviarEmailFila).toHaveBeenCalledTimes(2);
+    expect(emailService.enviarEmailFila.mock.calls[0][0].emails).toEqual(['morador2@teste.local']);
+    expect(callsMatching(/JOIN "condominio-bh"\."tb-condominios" c\s+ON c\.id = tu\.id_condominio/)).toHaveLength(0);
   });
 });

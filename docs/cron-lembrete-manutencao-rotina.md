@@ -75,6 +75,10 @@ Corpo de 200 (só contadores, sem dados pessoais):
   - chegou ao orçamento de tempo (`CRON_TEMPO_MAX_MS`, padrão 20 s);
   - chegou a 500 mensagens.
 - O cursor só avança sobre manutenções já tratadas, então nenhuma elegível é pulada. Cada chamada conclui ao menos uma manutenção.
+- **Os 20 s são um orçamento de processamento, não um timeout rígido.** O tempo só é verificado *entre* manutenções, e nenhuma consulta é interrompida.
+  - Não há `statement_timeout` configurado.
+  - Depois de estourar o orçamento, ainda podem rodar uma consulta de página, uma de destinatários e até 50 INSERTs.
+  - Uma consulta lenta pode, portanto, passar dos 20 s. O limite final é o timeout da função na Vercel: o PHP recebe erro, repete o cursor, e a deduplicação evita duplicidade.
 - O PHP deve:
   - repetir a chamada enquanto `completo` for `false`;
   - recusar um `proximo_cursor` repetido ou nulo com `completo: false`;
@@ -128,6 +132,17 @@ A linha em `tb_mensagens_fila` fica assim:
 - `assunto` com até 150 caracteres;
 - `mensagem_bruta` = texto da mensagem;
 - `payload` (JSONB) = objeto abaixo.
+
+**Revalidação no envio** (`src/helpers/destinatarioCron.js`, só para `cron_lembrete_manutencao` e `cron_aprovacao_pendente`):
+- Antes de enviar, o processador confere de novo, com os critérios da seleção, se o destinatário:
+  - continua no mesmo condomínio, e o condomínio continua ativo;
+  - tem perfil 3 ou 4 e status ativo;
+  - tem e-mail válido.
+- O e-mail **atual** (normalizado) só é usado se tudo isso se confirmar. Caso contrário, a mensagem não é enviada e vira falha definitiva (status 3, sem reenvio):
+  - `DESTINATARIO_NAO_AUTORIZADO`: desativado, perfil perdido, condomínio inativo ou e-mail inválido;
+  - `DESTINATARIO_NAO_ENCONTRADO_NO_CONDOMINIO`: mudou de condomínio ou foi excluído.
+- Erro de banco na revalidação resulta em `ERRO_PREPARACAO` (status 3), sem envio.
+- Os demais módulos da fila não são afetados.
 
 O processador da fila valida o payload (`validarManutencaoLembrete`) e chama o `public-email-dispatch.php` com `template: "manutencao_lembrete"`, `emails: [e-mail atual do usuário]`, `assunto` e `dados` (o payload). Payload inválido vira falha `PAYLOAD_INVALIDO`, sem envio. Respostas HTTP 500/503 do PHP viram **indeterminado** (sem reenvio).
 

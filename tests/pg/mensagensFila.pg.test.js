@@ -15,11 +15,17 @@ const DDL = `
     id INTEGER PRIMARY KEY, id_condominio INTEGER, nome TEXT, sobrenome TEXT, email TEXT, telefone TEXT,
     chat_id_telegram TEXT, apartamento TEXT, bloco TEXT, tipo_perfil_id INTEGER, status TEXT
   );
-  CREATE TABLE "condominio-bh"."tb-condominios" (id INTEGER PRIMARY KEY, nome TEXT);
+  CREATE TABLE "condominio-bh"."tb-condominios" (id INTEGER PRIMARY KEY, nome TEXT, ativo BOOLEAN NOT NULL DEFAULT true);
   CREATE TABLE "condominio-bh".tb_sgw_perfil (id INTEGER PRIMARY KEY, nome TEXT);
   INSERT INTO "condominio-bh"."tb-condominios" VALUES (1, 'Cond A'), (2, 'Cond B');
   INSERT INTO "condominio-bh"."tb-usuarios" (id, id_condominio, nome, chat_id_telegram, status)
        VALUES (10, 1, 'Ana', '555', 'ativo'), (20, 2, 'Bia', '777', 'ativo');
+  -- Síndicos para a revalidação dos crons de lembrete.
+  INSERT INTO "condominio-bh"."tb-usuarios" (id, id_condominio, nome, email, tipo_perfil_id, status) VALUES
+    (31, 1, 'Ativo', ' Sindico@A.Local ', 3, 'ativo'),
+    (32, 1, 'Desativado', 'desativado@a.local', 3, 'inativo'),
+    (33, 1, 'Rebaixado', 'rebaixado@a.local', 1, 'ativo'),
+    (34, 1, 'Trocou', 'novo@a.local', 4, 'Ativo');
 `;
 
 function criarRes() {
@@ -47,6 +53,7 @@ descrever('Fila de mensagens em PostgreSQL real (concorrência)', () => {
     await require('../../src/database/migrations/20260803233134-create-tb-mensagens-fila').up({ sequelize });
     await require('../../src/database/migrations/20260930000002-alter-tb-mensagens-fila-add-email').up({ sequelize });
     await sequelize.query(DDL);
+    await sequelize.query('ALTER TABLE "condominio-bh".tb_mensagens_fila ADD COLUMN IF NOT EXISTS payload JSONB NULL');
 
     require('../helpers/fakeDb')._fake.delegarPara(sequelize);
     const CondominioController = require('../../src/controllers/condominioController');
@@ -139,5 +146,46 @@ descrever('Fila de mensagens em PostgreSQL real (concorrência)', () => {
     expect(global.fetch).not.toHaveBeenCalled();
     const [linha] = await linhas(`SELECT status, falha FROM "condominio-bh".tb_mensagens_fila`);
     expect(linha).toEqual({ status: 3, falha: 'DESTINATARIO_NAO_ENCONTRADO_NO_CONDOMINIO' });
+  });
+  test('crons de lembrete: revalidação real do destinatário (ativo, desativado, rebaixado, e-mail alterado, condomínio inativo)', async () => {
+    const emailService = require('../../src/service/emailDispatchService');
+    emailService.enviarEmailFila.mockClear();
+    const { montarMensagem } = require('../../src/task/cron/lembreteManutencaoRotina')._internos;
+    const payload = JSON.stringify(montarMensagem({
+      condominio_nome: 'Cond A', nome_rotina: 'Bombas', local_rotina: null, nome_tipo: null, fornecedor_nome: null,
+      data_prevista: '31/12/2026', marco_dias: 30
+    }).payload);
+    for (const destino of [31, 32, 33, 34]) {
+      await sequelize.query(
+        `INSERT INTO "condominio-bh".tb_mensagens_fila (id_condominio, id_usuario_destino, tipo, mensagem_bruta, modulo, assunto, payload, status)
+         VALUES (1, :destino, 'email', 'x', 'cron_lembrete_manutencao', 'Assunto', CAST(:payload AS jsonb), 1)`,
+        { replacements: { destino, payload } }
+      );
+    }
+    await controller.processarFilaMensagens({}, criarRes());
+    const estado = await linhas('SELECT id_usuario_destino, status, falha FROM "condominio-bh".tb_mensagens_fila ORDER BY id');
+    expect(estado).toEqual([
+      { id_usuario_destino: 31, status: 2, falha: null },
+      { id_usuario_destino: 32, status: 3, falha: 'DESTINATARIO_NAO_AUTORIZADO' },
+      { id_usuario_destino: 33, status: 3, falha: 'DESTINATARIO_NAO_AUTORIZADO' },
+      { id_usuario_destino: 34, status: 2, falha: null }
+    ]);
+    expect(emailService.enviarEmailFila.mock.calls.map((c) => c[0].emails)).toEqual([['sindico@a.local'], ['novo@a.local']]);
+
+    // Condomínio desativado depois do enfileiramento: nada é enviado.
+    emailService.enviarEmailFila.mockClear();
+    await sequelize.query('UPDATE "condominio-bh"."tb-condominios" SET ativo = false WHERE id = 1');
+    try {
+      await sequelize.query(
+        `INSERT INTO "condominio-bh".tb_mensagens_fila (id_condominio, id_usuario_destino, tipo, mensagem_bruta, modulo, assunto, payload, status)
+         VALUES (1, 31, 'email', 'x', 'cron_aprovacao_pendente', 'Assunto', NULL, 1)`
+      );
+      await controller.processarFilaMensagens({}, criarRes());
+      const [ultima] = await linhas('SELECT status, falha FROM "condominio-bh".tb_mensagens_fila ORDER BY id DESC LIMIT 1');
+      expect(ultima).toEqual({ status: 3, falha: 'DESTINATARIO_NAO_AUTORIZADO' });
+      expect(emailService.enviarEmailFila).not.toHaveBeenCalled();
+    } finally {
+      await sequelize.query('UPDATE "condominio-bh"."tb-condominios" SET ativo = true WHERE id = 1');
+    }
   });
 });
