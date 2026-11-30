@@ -220,7 +220,12 @@ async function _processarEvento({ provider, logId, evento }) {
     );
   }
 
-  const atualizou = await cobrancaBancariaRepository.aplicarSituacao(cobranca, situacaoReal);
+  // Valor pago (com juros/multa) também vem só da reconsulta ao banco.
+  const resultadoBaixa = {};
+  const atualizou = await cobrancaBancariaRepository.aplicarSituacao(cobranca, situacaoReal, {
+    valorRecebido: detalhado?.cobranca?.valorTotalRecebido,
+    resultado: resultadoBaixa,
+  });
 
   await webhookLogRepository.marcarProcessado(logId, {
     status: 'processado',
@@ -235,7 +240,16 @@ async function _processarEvento({ provider, logId, evento }) {
       entidade: 'cobranca_bancaria',
       entidadeId: cobranca.id,
       idCondominio: cobranca.id_condominio,
-      detalhes: { provider, situacao_informada: situacaoInformada, situacao_aplicada: situacaoReal, id_receita: cobranca.id_receita },
+      detalhes: {
+        provider,
+        situacao_informada: situacaoInformada,
+        situacao_aplicada: situacaoReal,
+        id_receita: cobranca.id_receita,
+        ...(resultadoBaixa.valorRecebido != null ? { valor_recebido: resultadoBaixa.valorRecebido } : {}),
+        ...(resultadoBaixa.valorAnterior != null && resultadoBaixa.valorNovo !== resultadoBaixa.valorAnterior
+          ? { valor_condominio_anterior: resultadoBaixa.valorAnterior, valor_condominio_novo: resultadoBaixa.valorNovo }
+          : {}),
+      },
     });
   }
 }

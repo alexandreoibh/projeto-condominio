@@ -205,7 +205,7 @@ describe('Atomicidade e associação correta', () => {
     expect(cobranca.options.transaction).toBeTruthy();
     expect(receita.options.transaction).toBe(cobranca.options.transaction);
     expect(cobranca.options.transaction.finished).toBe('commit');
-    expect(receita.replacements).toEqual({ idReceita: 3, idCondominio: 1 });
+    expect(receita.replacements).toEqual({ idReceita: 3, idCondominio: 1, valorRecebido: null });
   });
 
   test('UPDATE condicional sem linha afetada → rollback, receita intocada', async () => {
@@ -225,6 +225,52 @@ describe('Atomicidade e associação correta', () => {
     const [cobranca] = callsMatching(/SET situacao = 'paga'/);
     expect(cobranca.options.transaction.finished).toBe('rollback');
     expect(callsMatching(/INSERT INTO "condominio-bh"\.tb_auditoria_seguranca/)).toHaveLength(0);
+  });
+
+  describe('pagamento com juros/multa (valor da API do banco, nunca do payload)', () => {
+    const pagarCom = async (valorTotalRecebido, { valorPayload } = {}) => {
+      habilitar();
+      on(/FROM "condominio-bh"\.tb_fin_cobranca_bancaria cb\s+JOIN/, () => [cobrancaEmitida]);
+      on(/SET situacao = 'paga'[\s\S]*RETURNING id/, () => [{ id: 7, id_receita: 3, id_condominio: 1 }]);
+      on(/UPDATE "condominio-bh"\.tb_fin_receitas r/, () => [{ valor_anterior: '500.00', valor_novo: '512.30' }]);
+      mockConsultarCobranca.mockResolvedValue({ cobranca: { situacao: 'RECEBIDO', valorTotalRecebido } });
+      const evento = { codigoSolicitacao: 'abc', situacao: 'RECEBIDO' };
+      if (valorPayload !== undefined) evento.valorTotalRecebido = valorPayload;
+      await enviar([evento]);
+      await global.aguardarPendentes();
+      return {
+        cobranca: callsMatching(/SET situacao = 'paga'/)[0],
+        receita: callsMatching(/UPDATE "condominio-bh"\.tb_fin_receitas/)[0],
+        auditoria: callsMatching(/INSERT INTO "condominio-bh"\.tb_auditoria_seguranca/)[0],
+      };
+    };
+
+    test('valor recebido da reconsulta vai para valor_pago e para o ajuste da receita; auditoria registra antes/depois', async () => {
+      const { cobranca, receita, auditoria } = await pagarCom('562.30');
+      expect(cobranca.replacements.valorRecebido).toBe(562.3);
+      expect(cobranca.sql).toMatch(/valor_pago = COALESCE\(CAST\(:valorRecebido AS numeric\), valor\)/);
+      expect(receita.replacements.valorRecebido).toBe(562.3);
+      // recebido − fundo de reserva, só quando supera valor + fundo; fundo intocado
+      expect(receita.sql).toMatch(/> ant\.valor \+ COALESCE\(ant\.valor_fundo_reserva, 0\)/);
+      expect(receita.sql).toMatch(/THEN CAST\(:valorRecebido AS numeric\) - COALESCE\(ant\.valor_fundo_reserva, 0\)/);
+      expect(receita.sql).not.toMatch(/SET[\s\S]*valor_fundo_reserva\s*=/);
+      const detalhes = JSON.parse(auditoria.replacements.detalhes);
+      expect(detalhes).toMatchObject({ valor_recebido: 562.3, valor_condominio_anterior: 500, valor_condominio_novo: 512.3 });
+    });
+
+    test('valor no corpo do webhook é ignorado; sem valor na API mantém o comportamento anterior', async () => {
+      const { cobranca, receita } = await pagarCom(undefined, { valorPayload: 99999 });
+      expect(cobranca.replacements.valorRecebido).toBeNull();
+      expect(receita.replacements.valorRecebido).toBeNull();
+    });
+
+    test.each([['negativo', -10], ['zero', 0], ['texto', 'abc'], ['infinito', 'Infinity']])(
+      'valor inválido da API (%s) não altera a receita', async (_nome, valor) => {
+        const { cobranca, receita } = await pagarCom(valor);
+        expect(cobranca.replacements.valorRecebido).toBeNull();
+        expect(receita.replacements.valorRecebido).toBeNull();
+      }
+    );
   });
 
   test('id_externo ambíguo (duas cobranças) → nenhuma reconsulta nem baixa', async () => {

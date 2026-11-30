@@ -69,7 +69,9 @@ async function reconciliarCobrancasBancarias() {
       const detalhado = await provider.consultarCobranca(linha, linha.id_externo);
       const situacaoNormalizada = _normalizarSituacaoInter(detalhado.cobranca?.situacao);
 
-      const atualizou = await cobrancaBancariaRepository.aplicarSituacao(cobranca, situacaoNormalizada);
+      const atualizou = await cobrancaBancariaRepository.aplicarSituacao(cobranca, situacaoNormalizada, {
+        valorRecebido: detalhado.cobranca?.valorTotalRecebido,
+      });
       if (atualizou) {
         resumo.atualizadas += 1;
         console.log(`[reconciliarCobrancasBancarias] Cobrança id=${cobranca.id} (receita id=${cobranca.id_receita}) atualizada para "${situacaoNormalizada}" via reconciliação ativa.`);
