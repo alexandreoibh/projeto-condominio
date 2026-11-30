@@ -5,7 +5,8 @@
 // payload; o HTML é gerado no frontend PHP (public-email-dispatch.php), que
 // recebe apenas DADOS em texto puro e escapa tudo. Nenhum HTML é aceito aqui.
 //
-// Contrato: docs/integracoes/contrato-fila-aprovacao-pendente.md
+// Contratos: docs/integracoes/contrato-fila-aprovacao-pendente.md e
+// docs/cron-lembrete-manutencao-rotina.md (manutencao_lembrete).
 
 const PAYLOAD_MAX_BYTES = 128 * 1024;
 const MAX_PEDIDOS = 300;
@@ -44,6 +45,12 @@ function linkAprovacao() {
   return host ? `https://${host}/aprovacao` : LINK_PADRAO;
 }
 
+// Link do lembrete de manutenção: https://<host confiável>/manutencao/lista.
+const CAMINHO_MANUTENCAO = '/manutencao/lista';
+function linkManutencao() {
+  return `https://${_hostBaseConfiavel() || HOST_PADRAO}${CAMINHO_MANUTENCAO}`;
+}
+
 function _hostsPermitidos() {
   const hosts = new Set([HOST_PADRAO]);
   const host = _hostBaseConfiavel();
@@ -52,17 +59,17 @@ function _hostsPermitidos() {
 }
 
 // Mesma regra do PHP (aprovacao_pendente_link_ok): https, host confiável, sem
-// usuário/senha/porta/query/fragmento, caminho exatamente /aprovacao. href
+// usuário/senha/porta/query/fragmento, caminho exatamente `caminho` (padrão /aprovacao). href
 // idêntico ao texto recusa ":443", barra final ou espaços que o URL
 // normalizaria e o parse_url do PHP enxergaria.
-function linkValido(link) {
+function linkValido(link, caminho = '/aprovacao') {
   if (typeof link !== 'string' || link.length > 300 || /[\s\u0000-\u001f\u007f-\u009f]/.test(link)) return false;
   try {
     const url = new URL(link);
     return url.href === link
       && url.protocol === 'https:'
       && !url.username && !url.password && !url.port && !url.search && !url.hash
-      && url.pathname === '/aprovacao'
+      && url.pathname === caminho
       && _hostsPermitidos().has(url.hostname.toLowerCase());
   } catch (_) {
     return false;
@@ -126,6 +133,45 @@ function validarAprovacaoPendente(payload) {
   return dados;
 }
 
+// ------------------------------------------- lembrete de manutenção (v1)
+const MANUTENCAO_PAYLOAD_MAX_BYTES = 8 * 1024;
+const MARCOS_MANUTENCAO = Object.freeze([30, 15, 3]);
+const CAMPOS_MANUTENCAO = [
+  'versao', 'condominio_nome', 'rotina_nome', 'tipo_nome', 'local', 'fornecedor_nome',
+  'data_prevista', 'dias_restantes', 'titulo', 'mensagem', 'link'
+];
+
+// Limites em CODE POINTS (= mb_strlen do PHP), não em unidades UTF-16; recusa
+// surrogate órfão (UTF-8 inválido, que o jsonb do PostgreSQL rejeita).
+const SURROGATE_ORFAO = /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/;
+function _textoCp(valor, max, { nulo = false } = {}) {
+  if (valor === null) return nulo;
+  if (typeof valor !== 'string' || valor.length === 0 || PROIBIDO.test(valor) || SURROGATE_ORFAO.test(valor)) return false;
+  return Array.from(valor).length <= max;
+}
+
+function validarManutencaoLembrete(payload) {
+  let dados = payload;
+  if (typeof dados === 'string') {
+    if (Buffer.byteLength(dados, 'utf8') > MANUTENCAO_PAYLOAD_MAX_BYTES) return false;
+    try { dados = JSON.parse(dados); } catch (_) { return false; }
+  }
+  if (Buffer.byteLength(JSON.stringify(dados ?? null), 'utf8') > MANUTENCAO_PAYLOAD_MAX_BYTES) return false;
+  if (!_somenteCampos(dados, CAMPOS_MANUTENCAO)) return false;
+  const ok = dados.versao === 1
+    && _textoCp(dados.condominio_nome, 200)
+    && _textoCp(dados.rotina_nome, 150)
+    && _textoCp(dados.tipo_nome, 100, { nulo: true })
+    && _textoCp(dados.local, 150, { nulo: true })
+    && _textoCp(dados.fornecedor_nome, 200, { nulo: true })
+    && typeof dados.data_prevista === 'string' && RE_DATA.test(dados.data_prevista)
+    && MARCOS_MANUTENCAO.includes(dados.dias_restantes)
+    && _textoCp(dados.titulo, 100)
+    && _textoCp(dados.mensagem, 600)
+    && linkValido(dados.link, CAMINHO_MANUTENCAO);
+  return ok ? dados : false;
+}
+
 // modulo (tb_mensagens_fila.modulo) → template do PHP + validador.
 const TEMPLATES_FILA = Object.freeze({
   cron_aprovacao_pendente: Object.freeze({
@@ -133,6 +179,12 @@ const TEMPLATES_FILA = Object.freeze({
     validar: validarAprovacaoPendente,
     // HTTP 500/503 do PHP podem vir depois de o provedor aceitar o e-mail:
     // indeterminado (status 5), não falha definitiva. Só para este template.
+    httpIndeterminado: Object.freeze([500, 503])
+  }),
+  cron_lembrete_manutencao: Object.freeze({
+    template: 'manutencao_lembrete',
+    validar: validarManutencaoLembrete,
+    // Mesmo critério conservador: 500/503 do PHP → indeterminado, sem reenvio.
     httpIndeterminado: Object.freeze([500, 503])
   })
 });
@@ -150,9 +202,12 @@ module.exports = {
   TEMPLATES_FILA,
   resolverTemplateFila,
   validarAprovacaoPendente,
+  validarManutencaoLembrete,
   textoSeguro,
   linkAprovacao,
+  linkManutencao,
   linkValido,
+  MANUTENCAO_PAYLOAD_MAX_BYTES,
   PAYLOAD_MAX_BYTES,
   MAX_PEDIDOS
 };

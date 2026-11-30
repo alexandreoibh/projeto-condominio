@@ -5,13 +5,13 @@
 // O crontab da VPS só dispara; todo o processamento é no backend.
 //
 // Rotinas reservadas (sem rota até sua implementação):
-//   POST /lembrete-manutencao-rotina  (CRON_SERVICE_KEY_LEMBRETE_MANUTENCAO)
 //   POST /lembrete-reserva-amanha     (CRON_SERVICE_KEY_LEMBRETE_RESERVA)
 
 const express = require('express');
 const { criarCronServiceGuard } = require('../helpers/cronServiceGuard');
 const lembreteAprovacaoPendente = require('../task/cron/lembreteAprovacaoPendente');
 const relatoriosAutomaticos = require('../task/cron/relatoriosAutomaticos');
+const lembreteManutencaoRotina = require('../task/cron/lembreteManutencaoRotina');
 
 const router = express.Router();
 
@@ -94,6 +94,31 @@ router.post('/relatorios-automaticos/resultado', guardaRelatorios, async (req, r
     }
     console.error(`[cron:relatorios] falha ao registrar resultado (${erro && erro.name ? erro.name : 'erro'})`);
     return res.status(500).json({ message: 'Falha ao registrar resultado.', codigo: 'erro_interno' });
+  }
+});
+
+// ------------------------------------------- lembrete de manutenção preventiva
+// Corpo opcional: { simular?: boolean, cursor?: "idCondominio:idRotina" }.
+// Sem data, condomínio, destinatário ou force: tudo é decidido no backend.
+router.post('/lembrete-manutencao-rotina', criarCronServiceGuard('lembrete_manutencao'), async (req, res) => {
+  const corpo = req.body === undefined || req.body === null ? {} : req.body;
+  const valido = _chavesSomente(corpo, ['simular', 'cursor'])
+    && (corpo.simular === undefined || typeof corpo.simular === 'boolean')
+    && (corpo.cursor === undefined || (typeof corpo.cursor === 'string' && corpo.cursor.length <= 21
+      && lembreteManutencaoRotina.lerCursor(corpo.cursor) !== null));
+  if (!valido) {
+    return res.status(400).json({ message: 'Parâmetros inválidos. Aceitos: simular (boolean) e cursor (string "idCondominio:idRotina").' });
+  }
+  try {
+    const resumo = await lembreteManutencaoRotina.executar({ simular: corpo.simular === true, cursor: corpo.cursor });
+    return res.status(200).json(resumo);
+  } catch (erro) {
+    console.error(`[cron:lembrete_manutencao] falha na execução (${erro && erro.name ? erro.name : 'erro'})`);
+    return res.status(500).json({
+      message: 'Falha ao processar lembretes de manutenção. Repita a partir do cursor informado (a deduplicação evita duplicidade).',
+      rotina: lembreteManutencaoRotina.ROTINA,
+      cursor: corpo.cursor || null
+    });
   }
 });
 

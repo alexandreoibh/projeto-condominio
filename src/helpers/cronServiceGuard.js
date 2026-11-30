@@ -24,8 +24,8 @@ const JANELA_SEG = 900;
 const ROTINAS = Object.freeze({
   lembrete_aprovacao: { envVar: 'CRON_SERVICE_KEY_LEMBRETE_APROVACAO' },
   relatorios: { envVar: 'CRON_SERVICE_KEY_RELATORIOS' },
+  lembrete_manutencao: { envVar: 'CRON_SERVICE_KEY_LEMBRETE_MANUTENCAO' },
   // Reservadas (fases futuras, sem rota):
-  // lembrete_manutencao: { envVar: 'CRON_SERVICE_KEY_LEMBRETE_MANUTENCAO' },
   // lembrete_reserva:    { envVar: 'CRON_SERVICE_KEY_LEMBRETE_RESERVA' },
 });
 
