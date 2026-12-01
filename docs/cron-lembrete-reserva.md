@@ -67,7 +67,7 @@ Num 500, o PHP repete o **mesmo** cursor no máximo 3 vezes, com espera crescent
 | `falhas` | erro de dados num envio (SQLSTATE 22/23). Os demais seguem. Uma nova passada no mesmo dia tenta só o que faltou |
 
 - **Simulação:** só leitura. Não faz INSERT, UPDATE ou DELETE nem retenção.
-- **Limites por chamada:** páginas de 50 reservas, até 500 mensagens e orçamento de 20 s (`CRON_TEMPO_MAX_MS`).
+- **Limites por chamada:** páginas de 50 reservas, até 500 mensagens e orçamento de 20 s. `CRON_TEMPO_MAX_MS` só reduz: o valor é limitado a 1000–20000 ms, e sem env, com 0 ou com valor inválido vale 20000.
   - O orçamento é verificado **entre reservas**: uma reserva nunca é dividida entre chamadas.
   - Não é um timeout rígido de banco. O limite final é o timeout da função na Vercel.
 
@@ -99,13 +99,21 @@ Num 500, o PHP repete o **mesmo** cursor no máximo 3 vezes, com espera crescent
 ### Revalidação antes do envio (processador da fila)
 Só para `modulo = 'cron_lembrete_reserva'`. Os demais módulos não mudam.
 
-1. Payload inválido → `PAYLOAD_INVALIDO`.
+1. Payload inválido → `PAYLOAD_INVALIDO`. Se a data da reserva no payload for igual ou anterior a hoje em São Paulo → `RESERVA_LEMBRETE_EXPIRADO`, antes de qualquer consulta.
 2. A reserva é relida com os mesmos critérios da seleção, menos a data relativa a hoje: status 1/2/3, condomínio ativo, espaço e morador do mesmo condomínio, morador ativo e com e-mail válido. Se não passar → `RESERVA_NAO_ELEGIVEL` (cancelada, reprovada, excluída, condomínio inativo, morador inativo ou sem e-mail).
 3. Papel `morador`: `id_usuario_destino` precisa ser o responsável atual. Papel `sindico`: perfil 3/4, ativo e do mesmo condomínio. Se não → `DESTINATARIO_NAO_AUTORIZADO`.
 4. O payload é remontado com os dados atuais e comparado com o enfileirado. Qualquer diferença (data/reagendamento, período, espaço, situação, nomes) → `RESERVA_ALTERADA`. Nada desatualizado é enviado.
 5. Se tudo confere, o envio usa o e-mail **atual** normalizado. Erro de banco → `ERRO_PREPARACAO`.
 
 Todas as falhas acima são definitivas (status 3, sem reenvio). Quem mudou de condomínio ou foi excluído cai antes, em `DESTINATARIO_NAO_ENCONTRADO_NO_CONDOMINIO`.
+
+**Limitação conhecida.** A comparação usa os 14 campos exibidos e não guarda `id_espaco` nem `id_usuario`.
+- Troca do responsável para outro morador com **mesmo nome e mesma unidade**: é detectada na mensagem do próprio morador (o `id_usuario` é conferido), mas não na mensagem do síndico.
+- Troca do espaço para outro com o **mesmo nome** no mesmo condomínio: não é detectada.
+
+Nos dois casos o e-mail mostra exatamente o que está no sistema, então não há conteúdo desatualizado.
+
+Proposta, pendente de aprovação: guardar no JSONB um bloco interno `_controle: { id_espaco, id_usuario }`, comparado na revalidação e **retirado antes** de validar e enviar ao PHP. O contrato de 14 campos não muda e não precisa de migration.
 
 ---
 

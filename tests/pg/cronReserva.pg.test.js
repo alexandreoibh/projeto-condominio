@@ -93,6 +93,15 @@ descrever('lembrete de reserva em PostgreSQL real', () => {
   const fila = () => q(`SELECT id, id_condominio, id_usuario_destino, assunto, payload, status, falha FROM ${S}.tb_mensagens_fila WHERE modulo = 'cron_lembrete_reserva' ORDER BY id`);
   const contarFila = async () => Number((await q(`SELECT count(*) FROM ${S}.tb_mensagens_fila WHERE modulo = 'cron_lembrete_reserva'`))[0].count);
   const contarDedup = async () => Number((await q(`SELECT count(*) FROM ${S}.tb_cron_envio WHERE rotina = 'lembrete_reserva'`))[0].count);
+  const { relogio } = rotina._internos;
+  const agoraOriginal = relogio.agora;
+  const processarTudo = async () => {
+    for (let i = 0; i < 10; i += 1) {
+      const res = criarRes();
+      await controller.processarFilaMensagens({}, res);
+      if (res.body.processadas === 0) break;
+    }
+  };
 
   beforeAll(async () => {
     if (/neon\.tech|amazonaws|vercel|prod/i.test(URL_PG)) throw new Error('TEST_PG_URL parece remoto/produção. Abortado.');
@@ -216,10 +225,11 @@ descrever('lembrete de reserva em PostgreSQL real', () => {
     await admin.query(`UPDATE ${S}."tb-usuarios" SET tipo_perfil_id = 1 WHERE id = 12`);                         // subsíndico rebaixado
     await admin.query(`UPDATE ${S}."tb-usuarios" SET email = ' Nova.Maria@Alfa.invalid ' WHERE id = 10`);       // e-mail alterado
     emailService.enviarEmailFila.mockClear();
-    for (let i = 0; i < 10; i += 1) {
-      const res = criarRes();
-      await controller.processarFilaMensagens({}, res);
-      if (res.body.processadas === 0) break;
+    relogio.agora = () => new Date('2026-12-01T15:00:00Z'); // reservas de 04/12 ainda futuras
+    try {
+      await processarTudo();
+    } finally {
+      relogio.agora = agoraOriginal;
     }
     const dia1 = (await fila()).filter((m) => [1, 2, 3, 13].includes(m.payload.codigo_reserva) && m.payload.data_reserva === '04/12/2026');
     expect(dia1.map((m) => [m.payload.codigo_reserva, m.id_usuario_destino, m.status, m.falha])).toEqual([
@@ -231,6 +241,21 @@ descrever('lembrete de reserva em PostgreSQL real', () => {
     ]);
     const enviados = emailService.enviarEmailFila.mock.calls.map((c) => c[0]).filter((e) => e.dados.codigo_reserva === 1);
     expect(enviados.map((e) => [e.template, e.emails])).toEqual([['reserva_lembrete_cron', ['nova.maria@alfa.invalid']], ['reserva_lembrete_cron', ['sind@alfa.invalid']]]);
+  });
+
+  test('lembrete expirado: processado no dia da reserva (SP) → RESERVA_LEMBRETE_EXPIRADO, sem envio', async () => {
+    await admin.query(`INSERT INTO ${S}.tb_espaco_agenda (id,id_condominio,id_espaco,id_usuario,status,data_agendamento,periodo_manha) VALUES (40,2,2,20,3,'2026-12-09 10:00:00',true)`);
+    expect(await rotina.executar(em('2026-12-06T14:30:00Z'))).toMatchObject({ data_reserva_alvo: '2026-12-09', mensagens_enfileiradas: 2 });
+    emailService.enviarEmailFila.mockClear();
+    relogio.agora = () => new Date('2026-12-09T03:00:00Z'); // 00:00 de 09/12 em SP
+    try {
+      await processarTudo();
+    } finally {
+      relogio.agora = agoraOriginal;
+    }
+    const linhas = (await fila()).filter((m) => m.payload.codigo_reserva === 40);
+    expect(linhas.map((m) => [m.status, m.falha])).toEqual([[3, 'RESERVA_LEMBRETE_EXPIRADO'], [3, 'RESERVA_LEMBRETE_EXPIRADO']]);
+    expect(emailService.enviarEmailFila).not.toHaveBeenCalled();
   });
 
   test('retenção: apaga só registros antigos DESTA rotina', async () => {

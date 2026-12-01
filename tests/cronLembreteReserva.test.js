@@ -372,6 +372,16 @@ describe('paginação e limites', () => {
     expect(fila).toHaveLength(12);
   });
 
+  test('CRON_TEMPO_MAX_MS só reduz: limitado a 1000–20000 ms', () => {
+    const { tempoMaximoMs } = rotina._internos;
+    expect(tempoMaximoMs()).toBe(20000);
+    for (const [env, esperado] of [['500000', 20000], ['20001', 20000], ['20000', 20000], ['15000', 15000], ['1000', 1000],
+      ['999', 1000], ['1', 1000], ['-5', 1000], ['0', 20000], ['abc', 20000], ['', 20000]]) {
+      process.env.CRON_TEMPO_MAX_MS = env;
+      expect([env, tempoMaximoMs()]).toEqual([env, esperado]);
+    }
+  });
+
   test('orçamento de tempo: ao menos uma reserva por chamada (progresso garantido)', async () => {
     process.env.CRON_TEMPO_MAX_MS = '1';
     instalarMundo({ condominios: [cond(1)], espacos: [esp(1, 1)], usuarios: [mor(10, 1, 'm@um.invalid')], reservas: [res(1, 1, 1, 10), res(2, 1, 1, 10)] });

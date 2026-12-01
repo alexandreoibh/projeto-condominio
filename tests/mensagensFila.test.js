@@ -631,7 +631,13 @@ describe('crons de lembrete: revalidação do destinatário no envio', () => {
 
 // ------------------------------------------- revalidação: lembrete de reserva
 describe('cron_lembrete_reserva: revalidação da reserva e do destinatário no envio', () => {
-  const { montarMensagem } = require('../src/task/cron/lembreteReserva')._internos;
+  const { montarMensagem, relogio } = require('../src/task/cron/lembreteReserva')._internos;
+  // Relógio fixo (11:30 de 01/12/2026 em SP): as reservas de 04/12 ainda estão no futuro,
+  // independentemente da data em que a suíte rodar.
+  const agoraOriginal = relogio.agora;
+  const fixarRelogio = (iso) => { relogio.agora = () => new Date(iso); };
+  beforeEach(() => fixarRelogio('2026-12-01T14:30:00Z'));
+  afterEach(() => { relogio.agora = agoraOriginal; });
   const BASE = {
     condominios: { 1: { nome: 'Ed. Alfa', ativo: true, escrita_bloco: 'Bloco' } },
     espacos: { 5: { id_condominio: 1, nome: 'Salão' } },
@@ -725,6 +731,41 @@ describe('cron_lembrete_reserva: revalidação da reserva e do destinatário no 
     expect(emailService.enviarEmailFila).not.toHaveBeenCalled();
     expect(fila[0].status).toBe(3);
     expect(fila[0].falha).toMatch(/^ERRO_PREPARACAO/);
+  });
+
+  test.each([
+    ['2026-12-04T02:59:59Z', 'enviado (03/12 23:59 em SP: a reserva de 04/12 ainda é futura)', 2, null],
+    ['2026-12-04T03:00:00Z', 'expirado (04/12 00:00 em SP: dia da reserva)', 3, 'RESERVA_LEMBRETE_EXPIRADO'],
+    ['2026-12-06T15:00:00Z', 'expirado (data já passou)', 3, 'RESERVA_LEMBRETE_EXPIRADO']
+  ])('virada de data — agora %s → %s', async (agora, _desc, status, falha) => {
+    const { fila } = cenario('morador');
+    fixarRelogio(agora);
+    await processar();
+    expect(fila[0]).toMatchObject({ status, falha });
+    if (falha) {
+      expect(emailService.enviarEmailFila).not.toHaveBeenCalled();
+      expect(callsMatching(/AND ea\.id = :id_reserva/)).toHaveLength(0); // bloqueia antes de consultar
+    }
+  });
+
+  test('expiração é exclusiva da reserva: manutenção e aprovação com datas passadas continuam enviando', async () => {
+    fixarRelogio('2027-06-01T12:00:00Z');
+    const { montarMensagem: montarManut } = require('../src/task/cron/lembreteManutencaoRotina')._internos;
+    const manut = montarManut({ condominio_nome: 'Ed. Alfa', nome_rotina: 'Bombas', local_rotina: null, nome_tipo: null, fornecedor_nome: null,
+      data_prevista: '31/12/2026', marco_dias: 30 }).payload;
+    const aprov = { versao: 1, condominio_nome: 'Ed. Alfa', total_pendentes: 1, pedidos_omitidos: 0, link: 'https://emorador.com.br/aprovacao',
+      pedidos: [{ unidade_rotulo: 'Bloco', bloco: 'A', apartamento: '101', morador_nome: 'Maria', espaco_nome: 'Salão',
+        taxa_reserva: null, custo_limpeza: null, data_solicitacao: '28/11/2026', data_evento: '05/12/2026' }] };
+    const sind = { id: 31, id_condominio: 1, nome: 'Sind', email: 'sind@alfa.local', tipo_perfil_id: 3, status: 'ativo' };
+    const { fila } = instalarFila({
+      itens: [
+        { id: 1, tipo: 'email', id_condominio: 1, id_usuario_destino: 31, modulo: 'cron_lembrete_manutencao', assunto: 'A', mensagem_bruta: 'x', payload: manut },
+        { id: 2, tipo: 'email', id_condominio: 1, id_usuario_destino: 31, modulo: 'cron_aprovacao_pendente', assunto: 'A', mensagem_bruta: 'x', payload: aprov }
+      ],
+      usuarios: [sind]
+    });
+    await processar();
+    expect(fila.map((l) => [l.status, l.falha])).toEqual([[2, null], [2, null]]);
   });
 
   test('payload adulterado → 3 (PAYLOAD_INVALIDO) antes de consultar a reserva', async () => {

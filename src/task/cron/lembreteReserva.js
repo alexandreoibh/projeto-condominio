@@ -45,9 +45,15 @@ function _limiteEnv(nome, padrao) {
 }
 const loteReservas = () => _limiteEnv('CRON_RESERVA_LOTE', consultas.LOTE_RESERVAS);
 const maxMensagens = () => _limiteEnv('CRON_RESERVA_MAX_MENSAGENS', MAX_MENSAGENS_POR_CHAMADA);
+// Orçamento por chamada: 1–20 s. A env só pode REDUZIR (sem env, 0 ou inválida → 20 s).
+const TEMPO_MAX_PADRAO_MS = 20000;
 function tempoMaximoMs() {
-  return Math.max(1000, Number.parseInt(process.env.CRON_TEMPO_MAX_MS, 10) || 20000);
+  const valor = Number.parseInt(process.env.CRON_TEMPO_MAX_MS, 10) || TEMPO_MAX_PADRAO_MS;
+  return Math.min(TEMPO_MAX_PADRAO_MS, Math.max(1000, valor));
 }
+
+// Relógio da revalidação (substituível só em testes).
+const relogio = { agora: () => new Date() };
 
 /** Data civil ISO + n dias (aritmética em UTC sobre a data, sem fuso). */
 function somarDias(iso, dias) {
@@ -374,6 +380,9 @@ const CAMPOS_COMPARADOS = [
 async function revalidar(item) {
   const dados = validarReservaLembrete(_payloadDe(item.payload));
   if (!dados) return { falha: 'PAYLOAD_INVALIDO' };
+  // Reserva no dia atual (SP) ou no passado: o lembrete perdeu o sentido; não envia.
+  const [dia, mes, ano] = dados.data_reserva.split('/');
+  if (`${ano}-${mes}-${dia}` <= dataLocalHoje(relogio.agora())) return { falha: 'RESERVA_LEMBRETE_EXPIRADO' };
   const idCondominio = Number(item.id_condominio);
   const idDestino = Number(item.id_usuario_destino);
   const linha = await consultas.consultarReservaAtual(dados.codigo_reserva, idCondominio);
@@ -404,5 +413,5 @@ module.exports = {
   MODULO_FILA,
   MAX_SINDICOS_POR_CONDOMINIO,
   MAX_MENSAGENS_POR_CHAMADA,
-  _internos: { somarDias, digestLembrete, montarMensagem, periodoTexto, unidadeTexto, destinatariosDaReserva, erroDeDados, maxMensagens }
+  _internos: { somarDias, digestLembrete, montarMensagem, periodoTexto, unidadeTexto, destinatariosDaReserva, erroDeDados, maxMensagens, tempoMaximoMs, relogio }
 };
