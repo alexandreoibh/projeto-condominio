@@ -6,7 +6,8 @@ const { registrarAuditoria } = require('../helpers/auditoria');
 const postgres = require('../database/postgres');
 const credentialCipher = require('../integrations/shared/credentialCipher');
 const bankingProviderRegistry = require('../integrations/bankingProviderRegistry');
-const { responderErroBancario, BankingIntegrationInactiveError } = require('../integrations/shared/bankingGuard');
+const bankingGuard = require('../integrations/shared/bankingGuard');
+const { responderErroBancario, BankingIntegrationInactiveError } = bankingGuard;
 const { situacaoBancaria, estadoIntegracao } = require('../integrations/shared/situacaoBancaria');
 const { codigoErroBancario, ultimoErroExibivel, logSeguro } = require('../integrations/shared/erroBancario');
 const normalizacao = require('../integrations/shared/normalizacaoBancaria');
@@ -79,7 +80,15 @@ class IntegracaoBancariaController {
 
       // B2.1.1: situação do condomínio (sem_integracao | inativa | bloqueada | operacional), aditiva.
       const situacao = await situacaoBancaria(req.id_condominio);
-      return res.status(200).json({ data: rows.map((row) => this._serializar(row)), situacao });
+      // B2.1.3: sinal explícito do interruptor global (só o booleano, nunca a
+      // configuração). "sem_integracao"/"inativa" NÃO autorizam conectar: a UI
+      // só oferece "Conectar" quando operacoes_bancarias_habilitadas === true.
+      const operacoesBancariasHabilitadas = bankingGuard.habilitado() === true;
+      return res.status(200).json({
+        data: rows.map((row) => this._serializar(row)),
+        situacao,
+        operacoes_bancarias_habilitadas: operacoesBancariasHabilitadas
+      });
     } catch (error) {
       return res.status(500).json({ message: 'Falha ao listar integrações bancárias.', codigo: codigoErroBancario(error) });
     }

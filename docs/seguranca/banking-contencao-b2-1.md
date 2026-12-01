@@ -304,3 +304,47 @@ A recusa do banco devolve a mensagem fixa "Falha ao emitir boleto bancário.", s
   - linha travada;
   - repetição;
   - bloqueio global.
+
+# B2.1.3 — Sinal `operacoes_bancarias_habilitadas` na listagem
+
+## Problema
+Com `BANKING_INTEGRATIONS_ENABLED` ausente ou diferente de `"true"` e sem integração cadastrada, `GET /api/condominio/financeiro/integracao-bancaria` devolvia só `situacao: "sem_integracao"`. O frontend tratava esse estado como permissão para exibir o botão **Conectar**, embora a conexão fosse recusada com 503.
+
+## Correção (`integracaoBancariaController.listarIntegracoes`)
+- A resposta 200 ganha o campo booleano `operacoes_bancarias_habilitadas`, obtido **exclusivamente** de `bankingGuard.habilitado()`.
+- Formato: `{ data, situacao, operacoes_bancarias_habilitadas }`.
+- Os estados `sem_integracao`, `inativa`, `bloqueada` e `operacional` não mudam, nem a semântica deles (`situacaoBancaria.js` não foi alterado).
+- O 500 da listagem não traz o campo: em caso de falha não existe sinal positivo.
+- O campo é só um booleano: não expõe o nome nem o valor da variável, nem credenciais. Com o interruptor ligado, a informação já era inferível por `bloqueada`/`operacional`.
+- Nenhuma rota ou middleware foi alterado:
+  - `bloquearSeDesabilitado` continua antes do multer, de `validarUploads`, de `exigirSenhaAtual` e do controller em `conectar` (Inter, Itaú, Bradesco), `testar`, `saldo` e `extrato`;
+  - `GET /`, `PUT /:id` e `DELETE /:id` continuam locais.
+
+## Regra para o frontend
+- Exibir **Conectar** somente se `operacoes_bancarias_habilitadas === true` **e** `situacao` for `sem_integracao` ou `inativa`.
+- Campo ausente (backend anterior) vale como `false`.
+- A barreira real continua sendo o 503 `BANKING_DISABLED` no backend.
+
+## Testes da B2.1.3 (`tests/bankingOperacoesHabilitadas.test.js`, 35 testes)
+- Matriz GET com 4 cenários (nenhuma, só inativas, ativa, mista) × 5 valores do interruptor (`"true"`, ausente, `"false"`, `"TRUE"`, `" true"`). Cada caso verifica:
+  - `situacao`;
+  - `estado` dos itens;
+  - booleano estrito;
+  - conjunto exato de chaves;
+  - ausência de vazamento;
+  - nenhuma chamada de rede nem decifragem.
+- Caso do incidente: `sem_integracao` com `false`.
+- O campo vem do guard (spy).
+- 500 sem o campo.
+- Autorização 401/403 inalterada.
+- Conectar Inter, Itaú e Bradesco com o interruptor desligado e arquivo inválido anexado:
+  - resposta 503 `BANKING_DISABLED`, sem 400/415 do upload;
+  - nenhum `bcrypt.compare`, `encrypt`, `decrypt` ou `fetch`;
+  - nenhuma query em `tb_login_tentativa`, `senha_hash` ou `tb_fin_integracao_bancaria`.
+- Controle: com o interruptor ligado, o mesmo envio chega à validação (não 503).
+- Com o interruptor desligado: `PUT /:id` e `DELETE /:id` dão 200; testar, saldo e extrato continuam 503.
+
+## Riscos residuais
+- Frontend antigo ou em cache que ignore o campo continua exibindo o botão (o backend recusa com 503).
+- O campo reflete o ambiente da instância que responde. Deployments antigos da Vercel ainda não auditados (P1) não têm o campo, e o frontend deve tratar a ausência como `false`.
+- A tela de preferência de boleto do morador (`/usuarios/me/baixar-boleto`) não foi alterada (fora do escopo).
