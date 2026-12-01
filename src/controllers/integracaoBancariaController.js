@@ -6,6 +6,7 @@ const { registrarAuditoria } = require('../helpers/auditoria');
 const postgres = require('../database/postgres');
 const credentialCipher = require('../integrations/shared/credentialCipher');
 const bankingProviderRegistry = require('../integrations/bankingProviderRegistry');
+const { responderErroBancario } = require('../integrations/shared/bankingGuard');
 
 const PERFIS_GESTAO = new Set(['Admin', 'Sindico', 'Sub-Sindico']);
 const AMBIENTES_VALIDOS = new Set(['sandbox', 'production']);
@@ -191,6 +192,7 @@ class IntegracaoBancariaController {
       await registrarAuditoria({ req, acao: 'integracao_conectada', entidade: 'integracao_bancaria', detalhes: { provider: 'inter' } });
       return res.status(200).json({ data: this._serializar(linhaFinal) });
     } catch (error) {
+      if (responderErroBancario(res, error)) return undefined; // B2.1: 503/409 neutros
       return res.status(500).json({ message: 'Falha ao conectar integração bancária.', detail: error.message });
     }
   }
@@ -299,6 +301,7 @@ class IntegracaoBancariaController {
       await registrarAuditoria({ req, acao: 'integracao_conectada', entidade: 'integracao_bancaria', detalhes: { provider: 'itau' } });
       return res.status(200).json({ data: this._serializar(linhaFinal) });
     } catch (error) {
+      if (responderErroBancario(res, error)) return undefined; // B2.1: 503/409 neutros
       return res.status(500).json({ message: 'Falha ao conectar integração bancária.', detail: error.message });
     }
   }
@@ -412,6 +415,7 @@ class IntegracaoBancariaController {
       await registrarAuditoria({ req, acao: 'integracao_conectada', entidade: 'integracao_bancaria', detalhes: { provider: 'bradesco' } });
       return res.status(200).json({ data: this._serializar(linhaFinal) });
     } catch (error) {
+      if (responderErroBancario(res, error)) return undefined; // B2.1: 503/409 neutros
       return res.status(500).json({ message: 'Falha ao conectar integração bancária.', detail: error.message });
     }
   }
@@ -457,6 +461,7 @@ class IntegracaoBancariaController {
 
       return res.status(200).json({ ok: teste.ok, erro: teste.ok ? undefined : teste.erro });
     } catch (error) {
+      if (responderErroBancario(res, error)) return undefined; // B2.1: 503/409 neutros
       return res.status(500).json({ message: 'Falha ao testar integração bancária.', detail: error.message });
     }
   }
@@ -484,6 +489,7 @@ class IntegracaoBancariaController {
         atualizado_em: resultado.atualizadoEm,
       });
     } catch (error) {
+      if (responderErroBancario(res, error)) return undefined; // B2.1: 503/409 neutros
       return res.status(502).json({ message: 'Falha ao consultar saldo bancário.', detail: error.message });
     }
   }
@@ -521,6 +527,7 @@ class IntegracaoBancariaController {
 
       return res.status(200).json({ data: transacoes });
     } catch (error) {
+      if (responderErroBancario(res, error)) return undefined; // B2.1: 503/409 neutros
       return res.status(502).json({ message: 'Falha ao consultar extrato bancário.', detail: error.message });
     }
   }

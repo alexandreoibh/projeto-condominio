@@ -4,6 +4,7 @@ const https = require('https');
 const fetch = require('node-fetch');
 const { obterBaseUrl } = require('./interConfig');
 const BankingHttpError = require('../shared/bankingHttpError');
+const bankingGuard = require('../shared/bankingGuard');
 
 /**
  * Monta o agente HTTPS com o certificado mTLS daquele condomínio. Não há
@@ -84,6 +85,8 @@ function _validarPathPermitido(path) {
  * @param {object} [params.query]
  */
 async function requisitar({ ambiente, path, method, accessToken, certificadoBase64, chavePrivadaBase64, body, query }) {
+  // Contenção B2.1: última barreira antes da rede (interruptor global).
+  bankingGuard.exigirHabilitado();
   _validarPathPermitido(path);
   const agent = _criarAgenteMtls(certificadoBase64, chavePrivadaBase64);
   const url = new URL(obterBaseUrl(ambiente) + path);
@@ -146,6 +149,7 @@ async function requisitar({ ambiente, path, method, accessToken, certificadoBase
  * @param {string} [params.escopo]
  */
 async function requisitarToken({ ambiente, clientId, clientSecret, certificadoBase64, chavePrivadaBase64, escopo }) {
+  bankingGuard.exigirHabilitado();
   const { PATHS } = require('./interConfig');
   const agent = _criarAgenteMtls(certificadoBase64, chavePrivadaBase64);
   const url = obterBaseUrl(ambiente) + PATHS.oauthToken;

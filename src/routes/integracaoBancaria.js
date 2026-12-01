@@ -10,6 +10,7 @@ const IntegracaoBancariaController = require('../controllers/integracaoBancariaC
 const auth = require('../helpers/auth');
 const { exigirGestor, exigirPerfis, PERFIL } = require('../helpers/permissoes');
 const { exigirSenhaAtual } = require('../helpers/reautenticacao');
+const { bloquearSeDesabilitado } = require('../integrations/shared/bankingGuard');
 
 // Incidente 22/11/2026: conectar, alterar ou desativar a integração bancária
 // decide para onde vão os pagamentos. Exige Admin (local) ou Síndico e a
@@ -53,12 +54,13 @@ router.get('/', auth, exigirGestor, controller.listarIntegracoes.bind(controller
 router.post(
   '/inter/conectar',
   auth,
+  ...exigirGestaoBancaria,
+  bloquearSeDesabilitado, // B2.1: interruptor global (503 BANKING_DISABLED)
   uploadCertificado.fields([
     { name: 'certificado', maxCount: 1 },
     { name: 'chave_privada', maxCount: 1 },
   ]),
   validarUploads('certificado'),
-  ...exigirGestaoBancaria,
   exigirSenhaAtual('integracao_bancaria'),
   [
     body('client_id').notEmpty().withMessage('client_id é obrigatório.'),
@@ -75,12 +77,13 @@ router.post(
 router.post(
   '/itau/conectar',
   auth,
+  ...exigirGestaoBancaria,
+  bloquearSeDesabilitado, // B2.1: interruptor global (503 BANKING_DISABLED)
   uploadCertificado.fields([
     { name: 'certificado', maxCount: 1 },
     { name: 'chave_privada', maxCount: 1 },
   ]),
   validarUploads('certificado'),
-  ...exigirGestaoBancaria,
   exigirSenhaAtual('integracao_bancaria'),
   [
     body('client_id').notEmpty().withMessage('client_id é obrigatório.'),
@@ -96,12 +99,13 @@ router.post(
 router.post(
   '/bradesco/conectar',
   auth,
+  ...exigirGestaoBancaria,
+  bloquearSeDesabilitado, // B2.1: interruptor global (503 BANKING_DISABLED)
   uploadCertificado.fields([
     { name: 'certificado', maxCount: 1 },
     { name: 'chave_privada', maxCount: 1 },
   ]),
   validarUploads('certificado'),
-  ...exigirGestaoBancaria,
   exigirSenhaAtual('integracao_bancaria'),
   [
     body('client_id').notEmpty().withMessage('client_id é obrigatório.'),
@@ -126,10 +130,13 @@ router.put(
 );
 
 // ── Testar / Saldo / Desativar ───────────────────────────────────────────────
+// GET /, PUT /:id (só multa/juros) e DELETE /:id (desativação) são LOCAIS:
+// continuam disponíveis com o interruptor desligado.
 
-router.post('/:id/testar', auth, exigirGestor, controller.testarIntegracao.bind(controller));
-router.get('/:id/saldo', auth, exigirGestor, controller.consultarSaldo.bind(controller));
-router.get('/:id/extrato', auth, exigirGestor, controller.consultarExtrato.bind(controller));
+// B2.1: comunicação bancária → interruptor global depois da autorização.
+router.post('/:id/testar', auth, exigirGestor, bloquearSeDesabilitado, controller.testarIntegracao.bind(controller));
+router.get('/:id/saldo', auth, exigirGestor, bloquearSeDesabilitado, controller.consultarSaldo.bind(controller));
+router.get('/:id/extrato', auth, exigirGestor, bloquearSeDesabilitado, controller.consultarExtrato.bind(controller));
 router.delete('/:id', auth, ...exigirGestaoBancaria, exigirSenhaAtual('integracao_bancaria'), controller.desativarIntegracao.bind(controller));
 
 module.exports = router;

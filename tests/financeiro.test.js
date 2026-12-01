@@ -25,7 +25,11 @@ const { on, callsMatching } = fakeDb._fake;
 const BLOB = 'https://teststore.private.blob.vercel-storage.com';
 const auth = (req, token) => req.set('Authorization', `Bearer ${token}`);
 
+// B2.1: estes testes cobrem autorização e regras além do interruptor bancário
+// (registry mockado); o interruptor em si é coberto em tests/bankingContencao.test.js.
+afterAll(() => { delete process.env.BANKING_INTEGRATIONS_ENABLED; });
 beforeEach(() => {
+  process.env.BANKING_INTEGRATIONS_ENABLED = 'true';
   mockConsultarCobranca.mockReset();
   global.fetch = jest.fn(async () => ({
     ok: true,

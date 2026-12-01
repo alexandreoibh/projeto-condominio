@@ -3,6 +3,7 @@
 const { QueryTypes } = require('sequelize');
 const postgres = require('../../database/postgres');
 const credentialCipher = require('../shared/credentialCipher');
+const bankingGuard = require('../shared/bankingGuard');
 const { requisitarToken } = require('./itauHttpClient');
 
 // Cache L1 por processo — mesmo padrão de interAuthClient.js: evita
@@ -24,18 +25,28 @@ function _tokenValido(expiraEm) {
  * @returns {Promise<string>} access_token válido.
  */
 async function obterAccessToken(credencial) {
-  const cacheado = cacheLocal.get(credencial.id);
-  if (cacheado && _tokenValido(cacheado.expiraEm)) {
-    return cacheado.accessToken;
-  }
-
-  // Outra instância pode ter renovado — relê antes de pedir um novo.
+  // Contenção B2.1: interruptor global + integração ativa antes do cache, da
+  // decifragem e do OAuth.
+  bankingGuard.exigirHabilitado();
+  bankingGuard.exigirIntegracaoAtiva(credencial);
+  // Relê a linha SEMPRE (antes do cache L1): desativada ou removida depois do
+  // início da operação → não usa token em cache, não renova, não decifra.
+  // Também serve para ver se outra instância já renovou o token.
   const [linhaAtual] = await postgres.query(
-    `SELECT access_token_cifrado, access_token_expira_em
+    `SELECT access_token_cifrado, access_token_expira_em, ativo
        FROM "condominio-bh".tb_fin_integracao_bancaria
       WHERE id = :id`,
     { replacements: { id: credencial.id }, type: QueryTypes.SELECT }
   );
+  if (!linhaAtual || linhaAtual.ativo !== true) {
+    cacheLocal.delete(credencial.id);
+    throw new bankingGuard.BankingIntegrationInactiveError();
+  }
+
+  const cacheado = cacheLocal.get(credencial.id);
+  if (cacheado && _tokenValido(cacheado.expiraEm)) {
+    return cacheado.accessToken;
+  }
 
   if (linhaAtual?.access_token_cifrado && _tokenValido(linhaAtual.access_token_expira_em)) {
     const accessToken = credentialCipher.decrypt(linhaAtual.access_token_cifrado);

@@ -1,6 +1,7 @@
 'use strict';
 
 const crypto = require('crypto');
+const bankingGuard = require('./bankingGuard');
 
 const ALGORITHM = 'aes-256-gcm';
 const IV_LENGTH = 12;
@@ -36,6 +37,8 @@ function encrypt(textoClaro) {
  * @returns {string} Texto em claro original.
  */
 function decrypt(textoCifrado) {
+  // Contenção B2.1: sem o interruptor bancário, nenhuma credencial é decifrada.
+  bankingGuard.exigirHabilitado();
   const chave = _obterChaveMestra();
   const [ivB64, authTagB64, cifradoB64] = String(textoCifrado).split(':');
   if (!ivB64 || !authTagB64 || !cifradoB64) {

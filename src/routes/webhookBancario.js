@@ -13,6 +13,7 @@ const cronQueueKeyGuard = require('../helpers/cronQueueKeyGuard');
 const crypto = require('crypto');
 const { reconciliarCobrancasBancarias, normalizarSituacaoProvider } = require('../task/reconciliarCobrancasBancarias');
 const { registrarAuditoria } = require('../helpers/auditoria');
+const { bloquearSeDesabilitado } = require('../integrations/shared/bankingGuard');
 
 // ─── Segurança do webhook (auditoria 27/11/2026, F3) ─────────────────────────
 // Fail-closed: desativado por padrão. Só processa se TODAS valerem:
@@ -95,7 +96,8 @@ function _headersParaLog(req) {
  * reconciliarCobrancasBancarias.js não roda na Vercel serverless.
  * Declarada ANTES de '/:provider' para não ser capturada por ela.
  */
-router.post('/reconciliar', cronQueueKeyGuard, async (req, res) => {
+// B2.1: interruptor global depois da autenticação do cron (503 BANKING_DISABLED).
+router.post('/reconciliar', cronQueueKeyGuard, bloquearSeDesabilitado, async (req, res) => {
   try {
     const resumo = await reconciliarCobrancasBancarias();
     return res.status(200).json(resumo);
@@ -111,7 +113,9 @@ router.post('/reconciliar', cronQueueKeyGuard, async (req, res) => {
  * devolvida pela API do banco na reconsulta (consultarCobranca), nunca a do
  * corpo recebido. Ver interWebhookHandler.js para o detalhe do payload real.
  */
-router.post('/:provider', _webhookGuard, async (req, res) => {
+// B2.1: webhook autenticado mas interruptor desligado → 503 sem gravar nem processar
+// (o banco pode reenviar depois; nenhuma reconsulta é feita).
+router.post('/:provider', _webhookGuard, bloquearSeDesabilitado, async (req, res) => {
   const { provider } = req.webhook;
 
   // Eventos já validados pelo contrato; duplicados no mesmo lote são descartados.

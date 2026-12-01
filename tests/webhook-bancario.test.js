@@ -25,6 +25,8 @@ const cobrancaEmitida = { id_cobranca: 7, id_condominio: 1, id_receita: 3, cb_pr
 const ambiente = { ...process.env };
 
 const habilitar = () => {
+  // B2.1: processar webhook exige também o interruptor bancário global.
+  process.env.BANKING_INTEGRATIONS_ENABLED = 'true';
   process.env.WEBHOOK_BANCARIO_HABILITADO = 'true';
   process.env.WEBHOOK_BANCARIO_PROVIDERS = 'inter';
   process.env.WEBHOOK_BANCARIO_SECRET = SEGREDO;

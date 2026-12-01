@@ -11,6 +11,7 @@ const pushNotificationService = require('../service/pushNotificationService');
 const { despacharEmail } = require('../service/emailDispatchService');
 const { waitUntil } = require('@vercel/functions');
 const bankingProviderRegistry = require('../integrations/bankingProviderRegistry');
+const bankingGuard = require('../integrations/shared/bankingGuard');
 
 const PERFIS_GESTAO = new Set(['Admin', 'Sindico', 'Sub-Sindico']);
 
@@ -869,6 +870,16 @@ class FinanceiroController {
       });
     }
 
+    // B2.1: interruptor desligado → registra a falha localmente (mesmo padrão
+    // de "sem integração ativa"), sem ler credenciais nem chamar o banco.
+    if (!bankingGuard.habilitado()) {
+      return await this._registrarFalhaEmissaoBoleto({
+        idCondominio, idReceita, valor: Number(receita.valor || 0) + Number(receita.valor_fundo_reserva || 0),
+        dataVencimento: receita.data_vencimento, status: 503,
+        message: 'Integração bancária temporariamente indisponível.',
+      });
+    }
+
     const [credencial] = await postgres.query(
       `SELECT * FROM "condominio-bh".tb_fin_integracao_bancaria
         WHERE id_condominio = :idCondominio AND ativo = true AND status_conexao = 'ativo'
@@ -1105,6 +1116,9 @@ class FinanceiroController {
           pix_copia_cola: cobranca.pix_copia_cola || null,
         };
         try {
+          // B2.1: com o interruptor desligado, a barreira central recusa a chamada
+          // antes de decifrar; o e-mail segue sem anexo (fluxo já existente).
+          if (!credencial) throw new bankingGuard.BankingIntegrationInactiveError();
           const provider = bankingProviderRegistry.getProvider(credencial.provider);
           const pdfBuffer = await provider.consultarCobrancaPdf(credencial, cobranca.id_externo);
           payload.boleto_pdf_base64 = pdfBuffer.toString('base64');
@@ -1139,6 +1153,8 @@ class FinanceiroController {
       const idCondominio = this._toInt(req.id_condominio, null);
       if (!idCondominio) return res.status(403).json({ message: 'Token sem id_condominio.' });
       if (!this._isGestor(req)) return res.status(403).json({ message: 'Acesso negado.' });
+      // B2.1: interruptor global (depois da autorização: 403/404 continuam iguais).
+      if (!bankingGuard.habilitado()) return bankingGuard.responderErroBancario(res, new bankingGuard.BankingDisabledError()) && undefined;
 
       const idReceita = this._toInt(req.params.id, null);
       const resultado = await this._emitirBoletoBancarioParaReceita({
@@ -1155,6 +1171,7 @@ class FinanceiroController {
 
       return res.status(200).json({ data: resultado.data });
     } catch (error) {
+      if (bankingGuard.responderErroBancario(res, error)) return undefined;
       return res.status(502).json({ message: 'Falha ao emitir boleto bancário.', detail: error.message });
     }
   }
@@ -1226,6 +1243,8 @@ class FinanceiroController {
 
       const acesso = await this._autorizarAcessoReceita(req, idReceita, idCondominio);
       if (!acesso.ok) return res.status(acesso.status).json({ message: acesso.message });
+      // B2.1: interruptor global (depois da autorização: 403/404 continuam iguais).
+      if (!bankingGuard.habilitado()) return bankingGuard.responderErroBancario(res, new bankingGuard.BankingDisabledError()) && undefined;
 
       const [cobranca] = await postgres.query(
         `SELECT cb.id_externo, ib.*
@@ -1238,6 +1257,8 @@ class FinanceiroController {
       );
 
       if (!cobranca) return res.status(404).json({ message: 'Nenhum boleto bancário emitido para esta receita.' });
+      // B2.1: integração desativada nunca é usada (sem decifrar credenciais).
+      bankingGuard.exigirIntegracaoAtiva(cobranca);
 
       const provider = bankingProviderRegistry.getProvider(cobranca.provider);
       const pdfBuffer = await provider.consultarCobrancaPdf(cobranca, cobranca.id_externo);
@@ -1246,6 +1267,7 @@ class FinanceiroController {
       res.setHeader('Content-Disposition', `inline; filename="boleto-receita-${idReceita}.pdf"`);
       return res.status(200).send(pdfBuffer);
     } catch (error) {
+      if (bankingGuard.responderErroBancario(res, error)) return undefined;
       return res.status(502).json({ message: 'Falha ao gerar PDF do boleto bancário.', detail: error.message });
     }
   }
@@ -1255,6 +1277,8 @@ class FinanceiroController {
       const idCondominio = this._toInt(req.id_condominio, null);
       if (!idCondominio) return res.status(403).json({ message: 'Token sem id_condominio.' });
       if (!this._isGestor(req)) return res.status(403).json({ message: 'Acesso negado.' });
+      // B2.1: interruptor global (depois da autorização: 403/404 continuam iguais).
+      if (!bankingGuard.habilitado()) return bankingGuard.responderErroBancario(res, new bankingGuard.BankingDisabledError()) && undefined;
 
       const idReceita = this._toInt(req.params.id, null);
       const motivo = this._normalizarTextoOuNull(req.body.motivo) || 'Cancelado pelo síndico';
@@ -1273,6 +1297,8 @@ class FinanceiroController {
         return res.status(422).json({ message: `Boleto já está com situação "${cobranca.situacao}", não pode ser cancelado.` });
       }
 
+      // B2.1: integração desativada nunca é usada (sem decifrar credenciais).
+      bankingGuard.exigirIntegracaoAtiva(cobranca);
       const provider = bankingProviderRegistry.getProvider(cobranca.cb_provider);
       await provider.cancelarCobranca(cobranca, cobranca.id_externo, motivo);
 
@@ -1293,6 +1319,7 @@ class FinanceiroController {
 
       return res.status(200).json({ message: 'Boleto cancelado com sucesso.' });
     } catch (error) {
+      if (bankingGuard.responderErroBancario(res, error)) return undefined;
       return res.status(502).json({ message: 'Falha ao cancelar boleto bancário.', detail: error.message });
     }
   }

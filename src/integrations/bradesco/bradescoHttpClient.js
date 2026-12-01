@@ -4,6 +4,7 @@ const https = require('https');
 const fetch = require('node-fetch');
 const { obterBaseUrl } = require('./bradescoConfig');
 const BankingHttpError = require('../shared/bankingHttpError');
+const bankingGuard = require('../shared/bankingGuard');
 
 /**
  * mTLS é sempre obrigatório no Bradesco (confirmado no guia do portal:
@@ -65,6 +66,8 @@ function _validarPathPermitido(path) {
  * @param {object} [params.query]
  */
 async function requisitar({ ambiente, path, method, accessToken, certificadoBase64, chavePrivadaBase64, body, query }) {
+  // Contenção B2.1: última barreira antes da rede (interruptor global).
+  bankingGuard.exigirHabilitado();
   _validarPathPermitido(path);
   const agent = _criarAgenteMtls(certificadoBase64, chavePrivadaBase64);
   const url = new URL(obterBaseUrl(ambiente) + path);
@@ -125,6 +128,7 @@ async function requisitar({ ambiente, path, method, accessToken, certificadoBase
  * @param {string} params.chavePrivadaBase64
  */
 async function requisitarToken({ ambiente, clientId, clientSecret, certificadoBase64, chavePrivadaBase64 }) {
+  bankingGuard.exigirHabilitado();
   const { PATHS } = require('./bradescoConfig');
   const agent = _criarAgenteMtls(certificadoBase64, chavePrivadaBase64);
   const url = obterBaseUrl(ambiente) + PATHS.oauthToken;

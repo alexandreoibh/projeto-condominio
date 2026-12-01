@@ -5,6 +5,8 @@
  * segundo provider, registrar a chave aqui — nenhum controller/rota precisa
  * mudar (eles sempre chamam `getProvider(credencial.provider)`).
  */
+const bankingGuard = require('./shared/bankingGuard');
+
 const providers = new Map();
 
 providers.set('inter', {
@@ -56,8 +58,31 @@ function getProvider(nomeProvider) {
   if (!provider) {
     throw new Error(`Provider bancário desconhecido: "${nomeProvider}"`);
   }
-  return provider;
+  return protegidos.get(nomeProvider);
 }
+
+// ── Barreira central (contenção B2.1) ─────────────────────────────────────
+// Todo método passa pelo interruptor global antes de qualquer código do
+// provider (decifragem, OAuth, rede). Métodos que recebem a linha da
+// integração exigem também `ativo === true`. Nenhum controller/worker
+// futuro consegue contornar isto chamando getProvider().
+const METODOS_COM_CREDENCIAL = new Set([
+  'emitirCobranca', 'consultarCobranca', 'cancelarCobranca', 'consultarCobrancaPdf', 'consultarSaldo', 'consultarExtrato'
+]);
+
+function _proteger(provider) {
+  const protegido = {};
+  for (const [metodo, fn] of Object.entries(provider)) {
+    protegido[metodo] = async (...args) => {
+      bankingGuard.exigirHabilitado();
+      if (METODOS_COM_CREDENCIAL.has(metodo)) bankingGuard.exigirIntegracaoAtiva(args[0]);
+      return fn(...args);
+    };
+  }
+  return Object.freeze(protegido);
+}
+
+const protegidos = new Map([...providers].map(([nome, provider]) => [nome, _proteger(provider)]));
 
 function listarProvidersDisponiveis() {
   return Array.from(providers.keys());

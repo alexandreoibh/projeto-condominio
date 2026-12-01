@@ -2,6 +2,7 @@ const cron = require('node-cron');
 const { QueryTypes } = require('sequelize');
 const postgres = require('../database/postgres');
 const bankingProviderRegistry = require('../integrations/bankingProviderRegistry');
+const bankingGuard = require('../integrations/shared/bankingGuard');
 const cobrancaBancariaRepository = require('../integrations/shared/cobrancaBancariaRepository');
 
 // Rede de segurança para o caso (raro, mas possível) de o webhook do banco
@@ -28,6 +29,11 @@ function _normalizarSituacaoInter(situacaoInter) {
  */
 async function reconciliarCobrancasBancarias() {
   const resumo = { verificadas: 0, atualizadas: 0, erros: 0 };
+  // B2.1: interruptor global — vale para o node-cron e para a rota manual.
+  // Nenhuma consulta ao banco de dados nem ao banco financeiro.
+  if (!bankingGuard.habilitado()) {
+    return { ...resumo, bloqueado: true, codigo: bankingGuard.CODIGO_DESABILITADO };
+  }
   let cobrancasPendentes;
   try {
     cobrancasPendentes = await postgres.query(
@@ -35,7 +41,7 @@ async function reconciliarCobrancasBancarias() {
               cb.situacao, cb.id_externo, cb.valor, cb.created_at,
               ib.*
          FROM "condominio-bh".tb_fin_cobranca_bancaria cb
-         JOIN "condominio-bh".tb_fin_integracao_bancaria ib ON ib.id = cb.id_integracao_bancaria
+         JOIN "condominio-bh".tb_fin_integracao_bancaria ib ON ib.id = cb.id_integracao_bancaria AND ib.ativo = true
         WHERE cb.situacao = 'emitida'
           AND cb.created_at < NOW() - INTERVAL '${MARGEM_MINUTOS} minutes'`,
       { type: QueryTypes.SELECT }
