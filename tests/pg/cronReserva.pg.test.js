@@ -162,6 +162,8 @@ descrever('lembrete de reserva em PostgreSQL real', () => {
     ]);
     expect(f[0].payload).toMatchObject({ data_reserva: '04/12/2026', unidade: 'Torre A Apto 101', morador_nome: 'Maria Souza', espaco_nome: 'Salão de Festas', condominio_nome: 'Ed. Alfa' });
     expect(f[0].assunto).toBe('Lembrete de reserva 04/12/2026: sua data se aproxima - Salão de Festas');
+    expect(f[0].payload._controle).toEqual({ versao: 1, id_espaco: 1, id_usuario: 10 });
+    expect(f[10].payload._controle).toEqual({ versao: 1, id_espaco: 2, id_usuario: 20 });
     expect(JSON.stringify(f)).not.toMatch(/99999|@|111|3199|Convidados/);
     expect(await contarDedup()).toBe(11);
   });
@@ -241,6 +243,30 @@ descrever('lembrete de reserva em PostgreSQL real', () => {
     ]);
     const enviados = emailService.enviarEmailFila.mock.calls.map((c) => c[0]).filter((e) => e.dados.codigo_reserva === 1);
     expect(enviados.map((e) => [e.template, e.emails])).toEqual([['reserva_lembrete_cron', ['nova.maria@alfa.invalid']], ['reserva_lembrete_cron', ['sind@alfa.invalid']]]);
+  });
+
+  test('troca de espaço ou morador com nomes e unidade IDÊNTICOS → RESERVA_ALTERADA (ids internos), sem envio', async () => {
+    await admin.query(`INSERT INTO ${S}.tb_espaco (id,id_condominio,nome) VALUES (4,1,'Salão de Festas')`);
+    await admin.query(`INSERT INTO ${S}."tb-usuarios" (id,id_condominio,nome,sobrenome,apartamento,bloco,email,tipo_perfil_id,status)
+      VALUES (16,1,'Maria','Souza','101','A','maria.outra@alfa.invalid',1,'ativo')`);
+    await admin.query(`INSERT INTO ${S}.tb_espaco_agenda (id,id_condominio,id_espaco,id_usuario,status,data_agendamento,periodo_manha) VALUES
+      (50,1,1,10,3,'2026-12-11 10:00:00',true),(51,1,1,10,3,'2026-12-11 15:00:00',true)`);
+    expect(await rotina.executar(em('2026-12-08T14:30:00Z'))).toMatchObject({ data_reserva_alvo: '2026-12-11', mensagens_enfileiradas: 4 });
+    await admin.query(`UPDATE ${S}.tb_espaco_agenda SET id_espaco = 4 WHERE id = 50`);   // mesmo nome de espaço
+    await admin.query(`UPDATE ${S}.tb_espaco_agenda SET id_usuario = 16 WHERE id = 51`); // mesmo nome e unidade
+    emailService.enviarEmailFila.mockClear();
+    relogio.agora = () => new Date('2026-12-08T15:00:00Z');
+    try {
+      await processarTudo();
+    } finally {
+      relogio.agora = agoraOriginal;
+    }
+    const linhas = (await fila()).filter((m) => [50, 51].includes(m.payload.codigo_reserva));
+    expect(linhas.map((m) => [m.payload.codigo_reserva, m.payload.papel, m.status, m.falha])).toEqual([
+      [50, 'morador', 3, 'RESERVA_ALTERADA'], [50, 'sindico', 3, 'RESERVA_ALTERADA'],
+      [51, 'morador', 3, 'RESERVA_ALTERADA'], [51, 'sindico', 3, 'RESERVA_ALTERADA']
+    ]);
+    expect(emailService.enviarEmailFila).not.toHaveBeenCalled();
   });
 
   test('lembrete expirado: processado no dia da reserva (SP) → RESERVA_LEMBRETE_EXPIRADO, sem envio', async () => {

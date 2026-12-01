@@ -11,10 +11,10 @@ const request = require('supertest');
 const app = require('../src/app');
 const fakeDb = require('./helpers/fakeDb');
 const rotina = require('../src/task/cron/lembreteReserva');
-const { resolverTemplateFila, validarReservaLembrete, TEMPLATES_FILA } = require('../src/helpers/templatesFila');
+const { resolverTemplateFila, validarReservaLembrete, separarReservaInterno, RESERVA_INTERNO_MAX_BYTES, TEMPLATES_FILA } = require('../src/helpers/templatesFila');
 
 const { on, callsMatching, state } = fakeDb._fake;
-const { somarDias, digestLembrete, montarMensagem, periodoTexto, unidadeTexto } = rotina._internos;
+const { somarDias, digestLembrete, montarMensagem, periodoTexto, unidadeTexto, payloadArmazenado } = rotina._internos;
 const ROTA = '/api/cron/lembrete-reserva';
 const CHAVE = 'chave-cron-reserva-0123456789abcdefXYZ-01';
 const ENV_ORIGINAL = { ...process.env };
@@ -53,7 +53,7 @@ function instalarMundo({ condominios = [], espacos = [], usuarios = [], reservas
     const u = usuarios.find((x) => x.id === r.id_usuario && x.id_condominio === r.id_condominio && ['ativo', 'Ativo'].includes(x.status));
     if (!c || c.ativo === false || !e || !u || ![1, 2, 3].includes(r.status)) return null;
     return {
-      id_reserva: r.id, id_condominio: r.id_condominio, id_usuario: r.id_usuario, status: r.status,
+      id_reserva: r.id, id_condominio: r.id_condominio, id_usuario: r.id_usuario, id_espaco: r.id_espaco, status: r.status,
       periodo_manha: r.periodo_manha ?? 1, periodo_tarde: r.periodo_tarde ?? 0, periodo_noite: r.periodo_noite ?? 0, modo_sala: r.modo_sala ?? null,
       data_reserva_iso: r.data, data_reserva: br(r.data), condominio_nome: c.nome, escrita_bloco: c.escrita_bloco ?? 'Bloco',
       espaco_nome: e.nome, morador_nome: u.nome, morador_sobrenome: u.sobrenome ?? null, morador_bloco: u.bloco ?? null,
@@ -183,7 +183,7 @@ describe('data civil de São Paulo e antecedência exata de 3 dias', () => {
 // ------------------------------------------------------------ payload
 describe('payload v1, período e template', () => {
   const linha = (extra = {}) => ({
-    id_reserva: 77, id_condominio: 1, id_usuario: 10, status: 3, periodo_manha: true, periodo_tarde: false, periodo_noite: true, modo_sala: null,
+    id_reserva: 77, id_condominio: 1, id_usuario: 10, id_espaco: 5, status: 3, periodo_manha: true, periodo_tarde: false, periodo_noite: true, modo_sala: null,
     data_reserva_iso: '2026-12-04', data_reserva: '04/12/2026', condominio_nome: 'Ed. Alfa', escrita_bloco: 'Torre', espaco_nome: 'Salão de Festas',
     morador_nome: 'Maria', morador_sobrenome: 'Souza', morador_bloco: 'A', morador_apartamento: '101', morador_email: 'm@a.invalid', ...extra
   });
@@ -199,7 +199,16 @@ describe('payload v1, período e template', () => {
     });
     expect(m.assunto).toBe('Lembrete de reserva 04/12/2026: sua data se aproxima - Salão de Festas');
     expect(TEMPLATES_FILA.cron_lembrete_reserva.template).toBe('reserva_lembrete_cron');
-    expect(resolverTemplateFila('cron_lembrete_reserva', JSON.stringify(m.payload))).toMatchObject({ template: 'reserva_lembrete_cron' });
+    // A fila guarda o formato interno; o PHP recebe só os 14 campos (sem _controle).
+    const interno = payloadArmazenado(m.payload, linha());
+    expect(interno._controle).toEqual({ versao: 1, id_espaco: 5, id_usuario: 10 });
+    const resolvido = resolverTemplateFila('cron_lembrete_reserva', JSON.stringify(interno));
+    expect(resolvido).toMatchObject({ template: 'reserva_lembrete_cron' });
+    expect(Object.keys(resolvido.dados)).toHaveLength(14);
+    expect(resolvido.dados).toEqual(m.payload);
+    expect(JSON.stringify(resolvido)).not.toMatch(/_controle|id_espaco|id_usuario/);
+    // Sem o bloco interno: falha fechada.
+    expect(resolverTemplateFila('cron_lembrete_reserva', m.payload)).toBeNull();
     expect(resolverTemplateFila('cron_lembrete_manutencao', m.payload)).toBeNull();
     expect(JSON.stringify(m.payload)).not.toMatch(/@|observ/i);
   });
@@ -221,6 +230,23 @@ describe('payload v1, período e template', () => {
     expect(periodoTexto({ periodo_manha: true, periodo_tarde: true })).toBe('Manhã, Tarde');
     expect(unidadeTexto({ morador_apartamento: '12' })).toBe('Apto 12');
     expect(unidadeTexto({})).toBeNull();
+  });
+
+  test('bloco interno _controle: validação estrita e falha fechada', () => {
+    const externo = montarMensagem(linha(), 'morador').payload;
+    const ok = { ...externo, _controle: { versao: 1, id_espaco: 5, id_usuario: 10 } };
+    expect(separarReservaInterno(ok)).toEqual({ dados: externo, controle: { versao: 1, id_espaco: 5, id_usuario: 10 } });
+    expect(separarReservaInterno(JSON.stringify(ok))).toBeTruthy();
+    const ctl = (c) => ({ ...externo, _controle: c });
+    const ruins = [
+      externo, ctl(null), ctl([]), ctl('x'), ctl({ versao: 1, id_espaco: 5 }), ctl({ versao: 1, id_espaco: 5, id_usuario: 10, extra: 1 }),
+      ctl({ versao: 2, id_espaco: 5, id_usuario: 10 }), ctl({ versao: '1', id_espaco: 5, id_usuario: 10 }),
+      ...[0, -1, '5', 1.5, 2147483648, null, Number.NaN].flatMap((v) => [ctl({ versao: 1, id_espaco: v, id_usuario: 10 }), ctl({ versao: 1, id_espaco: 5, id_usuario: v })]),
+      { ...ok, extra: 1 }, { ...ok, papel: 'admin' }, '{nao-json', null, [ok]
+    ];
+    for (const p of ruins) expect(separarReservaInterno(p)).toBeNull();
+    // Tamanhos validados em separado: interno acima do limite é recusado mesmo como string.
+    expect(separarReservaInterno(JSON.stringify(ok) + ' '.repeat(RESERVA_INTERNO_MAX_BYTES))).toBeNull();
   });
 
   test('limites UTF-8 (code points) e validador estrito', () => {
@@ -258,6 +284,12 @@ describe('destinatários, deduplicação e isolamento', () => {
       [1, 10, 'morador'], [1, 11, 'sindico'], [2, 21, 'morador'], [2, 20, 'sindico']
     ]);
     expect(fila.every((m) => m.modulo === 'cron_lembrete_reserva' && m.rotina === 'lembrete_reserva' && !m.digest.includes('@'))).toBe(true);
+    // Bloco interno gravado com os ids da reserva (espaço e morador responsável).
+    expect(fila.map((m) => m.payload._controle)).toEqual([
+      { versao: 1, id_espaco: 1, id_usuario: 10 }, { versao: 1, id_espaco: 1, id_usuario: 10 },
+      { versao: 1, id_espaco: 2, id_usuario: 21 }, { versao: 1, id_espaco: 2, id_usuario: 21 }
+    ]);
+    expect(JSON.stringify(r)).not.toMatch(/_controle|id_espaco/);
     expect(JSON.stringify(r)).not.toMatch(/@/);
   });
 

@@ -107,13 +107,14 @@ Só para `modulo = 'cron_lembrete_reserva'`. Os demais módulos não mudam.
 
 Todas as falhas acima são definitivas (status 3, sem reenvio). Quem mudou de condomínio ou foi excluído cai antes, em `DESTINATARIO_NAO_ENCONTRADO_NO_CONDOMINIO`.
 
-**Limitação conhecida.** A comparação usa os 14 campos exibidos e não guarda `id_espaco` nem `id_usuario`.
-- Troca do responsável para outro morador com **mesmo nome e mesma unidade**: é detectada na mensagem do próprio morador (o `id_usuario` é conferido), mas não na mensagem do síndico.
-- Troca do espaço para outro com o **mesmo nome** no mesmo condomínio: não é detectada.
-
-Nos dois casos o e-mail mostra exatamente o que está no sistema, então não há conteúdo desatualizado.
-
-Proposta, pendente de aprovação: guardar no JSONB um bloco interno `_controle: { id_espaco, id_usuario }`, comparado na revalidação e **retirado antes** de validar e enviar ao PHP. O contrato de 14 campos não muda e não precisa de migration.
+**Bloco interno `_controle` (só backend).**
+- A fila guarda os 14 campos externos e mais `"_controle": { "versao": 1, "id_espaco": <int>, "id_usuario": <int> }`, com os ids da reserva no enfileiramento.
+- Na revalidação, logo depois de reler a reserva e antes de verificar o destinatário, os ids são comparados com os atuais. Espaço ou morador responsável diferente → `RESERVA_ALTERADA`, mesmo com nomes e unidade idênticos (também na mensagem do síndico).
+- Bloco ausente ou inválido → `PAYLOAD_INVALIDO` (fail closed). Inválido inclui: chaves diferentes das três, `versao` ≠ 1, ids que não sejam inteiros de 1 a 2147483647.
+- Tamanhos validados em separado:
+  - armazenado: até 8 KiB + 512 bytes;
+  - externo: até 8 KiB, pelo `validarReservaLembrete`.
+- O bloco é **removido** antes de montar o envelope: o PHP recebe só os 14 campos do contrato da seção 2. Os ids não aparecem nos logs nem na resposta do endpoint.
 
 ---
 

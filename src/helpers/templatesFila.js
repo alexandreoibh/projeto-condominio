@@ -210,6 +210,37 @@ function validarReservaLembrete(payload) {
   return ok ? dados : false;
 }
 
+// Formato ARMAZENADO na fila (só backend): os 14 campos externos + bloco
+// interno `_controle` { versao: 1, id_espaco, id_usuario }, usado pela
+// revalidação para detectar troca de espaço/morador com nomes idênticos.
+// O bloco é removido aqui e NUNCA chega ao PHP. Tamanhos validados em
+// separado: interno (≤ 8 KiB + 512) e externo (≤ 8 KiB, validarReservaLembrete).
+const RESERVA_INTERNO_MAX_BYTES = RESERVA_PAYLOAD_MAX_BYTES + 512;
+const CAMPOS_CONTROLE_RESERVA = ['versao', 'id_espaco', 'id_usuario'];
+const _idInterno = (v) => Number.isSafeInteger(v) && v >= 1 && v <= 2147483647;
+
+function separarReservaInterno(payload) {
+  let bruto = payload;
+  if (typeof bruto === 'string') {
+    if (Buffer.byteLength(bruto, 'utf8') > RESERVA_INTERNO_MAX_BYTES) return null;
+    try { bruto = JSON.parse(bruto); } catch (_) { return null; }
+  }
+  if (Buffer.byteLength(JSON.stringify(bruto ?? null), 'utf8') > RESERVA_INTERNO_MAX_BYTES) return null;
+  if (!_somenteCampos(bruto, [...CAMPOS_RESERVA, '_controle'])) return null;
+  const controle = bruto._controle;
+  if (!_somenteCampos(controle, CAMPOS_CONTROLE_RESERVA) || controle.versao !== 1
+    || !_idInterno(controle.id_espaco) || !_idInterno(controle.id_usuario)) return null;
+  const externo = {};
+  for (const campo of CAMPOS_RESERVA) externo[campo] = bruto[campo];
+  const dados = validarReservaLembrete(externo);
+  return dados ? { dados, controle: { versao: 1, id_espaco: controle.id_espaco, id_usuario: controle.id_usuario } } : null;
+}
+
+function validarReservaInterno(payload) {
+  const separado = separarReservaInterno(payload);
+  return separado ? separado.dados : false;
+}
+
 // modulo (tb_mensagens_fila.modulo) → template do PHP + validador.
 const TEMPLATES_FILA = Object.freeze({
   cron_aprovacao_pendente: Object.freeze({
@@ -228,7 +259,8 @@ const TEMPLATES_FILA = Object.freeze({
   // Novo template; o reserva_lembrete legado (outros fluxos) não é tocado.
   cron_lembrete_reserva: Object.freeze({
     template: 'reserva_lembrete_cron',
-    validar: validarReservaLembrete,
+    // Recebe o formato armazenado; devolve SÓ os 14 campos externos (sem _controle).
+    validar: validarReservaInterno,
     httpIndeterminado: Object.freeze([500, 503])
   })
 });
@@ -248,6 +280,8 @@ module.exports = {
   validarAprovacaoPendente,
   validarManutencaoLembrete,
   validarReservaLembrete,
+  separarReservaInterno,
+  RESERVA_INTERNO_MAX_BYTES,
   textoSeguro,
   linkAprovacao,
   linkManutencao,

@@ -23,7 +23,7 @@ const crypto = require('crypto');
 const { QueryTypes } = require('sequelize');
 const postgres = require('../../database/postgres');
 const { getJwtSecret } = require('../../helpers/segredos');
-const { textoSeguro, linkReserva, validarReservaLembrete } = require('../../helpers/templatesFila');
+const { textoSeguro, linkReserva, validarReservaLembrete, separarReservaInterno } = require('../../helpers/templatesFila');
 const { _internos: { dataLocalHoje, normalizarEmail } } = require('./lembreteAprovacaoPendente');
 const { consultarDestinatarios } = require('./manutencaoConsultas');
 const consultas = require('./reservaConsultas');
@@ -171,6 +171,15 @@ function montarMensagem(linha, papel) {
     ? `Lembrete de reserva ${data}: sua data se aproxima - ${espaco}`
     : `Lembrete de reserva ${data} - ${espaco}`;
   return { payload, assunto: cortar(assunto, 150), mensagem: payload.mensagem };
+}
+
+/** Payload ARMAZENADO na fila: externo + _controle; null se não passar na validação interna. */
+function payloadArmazenado(payloadExterno, linha) {
+  const interno = {
+    ...payloadExterno,
+    _controle: { versao: 1, id_espaco: Number(linha.id_espaco), id_usuario: Number(linha.id_usuario) }
+  };
+  return separarReservaInterno(interno) ? interno : null;
 }
 
 async function _enfileirar({ idCondominio, idUsuario, digest, dataLocal, assunto, mensagem, payload }) {
@@ -322,7 +331,9 @@ async function executar({ simular = false, cursor, agora = new Date() } = {}) {
         for (const destinatario of destinatarios) {
           tentativas += 1;
           const msg = mensagens[destinatario.papel];
-          if (!msg) {
+          // Formato armazenado: 14 campos externos + bloco interno _controle (nunca vai ao PHP).
+          const payloadInterno = msg ? payloadArmazenado(msg.payload, linha) : null;
+          if (!msg || !payloadInterno) {
             console.error(`[cron:${ROTINA}] payload inválido (reserva id=${idReserva})`);
             resumo.falhas += 1;
             continue;
@@ -336,7 +347,7 @@ async function executar({ simular = false, cursor, agora = new Date() } = {}) {
             }
             const enfileirou = await _enfileirar({
               idCondominio, idUsuario: destinatario.idUsuario, digest, dataLocal,
-              assunto: msg.assunto, mensagem: msg.mensagem, payload: msg.payload
+              assunto: msg.assunto, mensagem: msg.mensagem, payload: payloadInterno
             });
             if (enfileirou) resumo.mensagens_enfileiradas += 1;
             else resumo.ignoradas_dedup += 1;
@@ -363,10 +374,6 @@ async function executar({ simular = false, cursor, agora = new Date() } = {}) {
 }
 
 // ------------------------------------------------- revalidação antes do envio
-const _payloadDe = (valor) => {
-  if (typeof valor === 'string') { try { return JSON.parse(valor); } catch (_) { return null; } }
-  return valor && typeof valor === 'object' ? valor : null;
-};
 const CAMPOS_COMPARADOS = [
   'versao', 'papel', 'situacao', 'condominio_nome', 'espaco_nome', 'data_reserva', 'periodo',
   'morador_nome', 'unidade', 'codigo_reserva', 'dias_restantes', 'titulo', 'mensagem', 'link'
@@ -378,8 +385,10 @@ const CAMPOS_COMPARADOS = [
  * ERRO_PREPARACAO, sem envio).
  */
 async function revalidar(item) {
-  const dados = validarReservaLembrete(_payloadDe(item.payload));
-  if (!dados) return { falha: 'PAYLOAD_INVALIDO' };
+  // Fail closed: sem bloco _controle válido (ou externo inválido) não há envio.
+  const separado = separarReservaInterno(item.payload);
+  if (!separado) return { falha: 'PAYLOAD_INVALIDO' };
+  const { dados, controle } = separado;
   // Reserva no dia atual (SP) ou no passado: o lembrete perdeu o sentido; não envia.
   const [dia, mes, ano] = dados.data_reserva.split('/');
   if (`${ano}-${mes}-${dia}` <= dataLocalHoje(relogio.agora())) return { falha: 'RESERVA_LEMBRETE_EXPIRADO' };
@@ -387,6 +396,10 @@ async function revalidar(item) {
   const idDestino = Number(item.id_usuario_destino);
   const linha = await consultas.consultarReservaAtual(dados.codigo_reserva, idCondominio);
   if (!linha || !normalizarEmail(linha.morador_email)) return { falha: 'RESERVA_NAO_ELEGIVEL' };
+  // Espaço ou morador responsável trocados (mesmo com nomes/unidade idênticos).
+  if (controle.id_espaco !== Number(linha.id_espaco) || controle.id_usuario !== Number(linha.id_usuario)) {
+    return { falha: 'RESERVA_ALTERADA' };
+  }
 
   let email;
   if (dados.papel === 'morador') {
@@ -413,5 +426,5 @@ module.exports = {
   MODULO_FILA,
   MAX_SINDICOS_POR_CONDOMINIO,
   MAX_MENSAGENS_POR_CHAMADA,
-  _internos: { somarDias, digestLembrete, montarMensagem, periodoTexto, unidadeTexto, destinatariosDaReserva, erroDeDados, maxMensagens, tempoMaximoMs, relogio }
+  _internos: { somarDias, digestLembrete, montarMensagem, payloadArmazenado, periodoTexto, unidadeTexto, destinatariosDaReserva, erroDeDados, maxMensagens, tempoMaximoMs, relogio }
 };

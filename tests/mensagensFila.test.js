@@ -631,7 +631,7 @@ describe('crons de lembrete: revalidação do destinatário no envio', () => {
 
 // ------------------------------------------- revalidação: lembrete de reserva
 describe('cron_lembrete_reserva: revalidação da reserva e do destinatário no envio', () => {
-  const { montarMensagem, relogio } = require('../src/task/cron/lembreteReserva')._internos;
+  const { montarMensagem, payloadArmazenado, relogio } = require('../src/task/cron/lembreteReserva')._internos;
   // Relógio fixo (11:30 de 01/12/2026 em SP): as reservas de 04/12 ainda estão no futuro,
   // independentemente da data em que a suíte rodar.
   const agoraOriginal = relogio.agora;
@@ -655,7 +655,7 @@ describe('cron_lembrete_reserva: revalidação da reserva e do destinatário no 
     const u = mundo.usuarios.find((x) => x.id === r.id_usuario && x.id_condominio === r.id_condominio && ['ativo', 'Ativo'].includes(x.status));
     if (!c || !c.ativo || !e || e.id_condominio !== r.id_condominio || !u) return null;
     const [a, m, d] = r.data.split('-');
-    return { id_reserva: idReserva, id_condominio: r.id_condominio, id_usuario: r.id_usuario, status: r.status, periodo_manha: r.periodo_manha,
+    return { id_reserva: idReserva, id_condominio: r.id_condominio, id_usuario: r.id_usuario, id_espaco: r.id_espaco, status: r.status, periodo_manha: r.periodo_manha,
       periodo_tarde: r.periodo_tarde, periodo_noite: r.periodo_noite, modo_sala: r.modo_sala, data_reserva_iso: r.data, data_reserva: `${d}/${m}/${a}`,
       condominio_nome: c.nome, escrita_bloco: c.escrita_bloco, espaco_nome: e.nome, morador_nome: u.nome, morador_sobrenome: u.sobrenome,
       morador_bloco: u.bloco, morador_apartamento: u.apartamento, morador_email: u.email };
@@ -664,10 +664,12 @@ describe('cron_lembrete_reserva: revalidação da reserva e do destinatário no 
   function cenario(papel, mudar = () => {}, { falhar = false } = {}) {
     const mundo = { ...clone(BASE), usuarios: [morador(), sindico()] };
     const destino = papel === 'morador' ? 30 : 31;
-    const { payload, assunto } = montarMensagem(linhaDe(mundo, 77, 1), papel);
+    const linhaOriginal = linhaDe(mundo, 77, 1);
+    const { payload, assunto } = montarMensagem(linhaOriginal, papel);
+    const interno = payloadArmazenado(payload, linhaOriginal); // formato armazenado (com _controle)
     mudar(mundo);
     const resultado = instalarFila({
-      itens: [{ id: 1, tipo: 'email', id_condominio: 1, id_usuario_destino: destino, modulo: 'cron_lembrete_reserva', assunto, mensagem_bruta: 'x', payload }],
+      itens: [{ id: 1, tipo: 'email', id_condominio: 1, id_usuario_destino: destino, modulo: 'cron_lembrete_reserva', assunto, mensagem_bruta: 'x', payload: interno }],
       usuarios: mundo.usuarios
     });
     on(/AND ea\.id = :id_reserva/, (r) => {
@@ -681,13 +683,37 @@ describe('cron_lembrete_reserva: revalidação da reserva e do destinatário no 
     return { ...resultado, payload };
   }
 
-  test.each(['morador', 'sindico'])('%s autorizado → envia ao e-mail atual normalizado com os dados enfileirados', async (papel) => {
+  test.each(['morador', 'sindico'])('%s autorizado → envia ao e-mail atual; o envelope ao PHP tem só os 14 campos (sem _controle)', async (papel) => {
     const { fila, payload } = cenario(papel);
+    expect(fila[0].payload._controle).toEqual({ versao: 1, id_espaco: 5, id_usuario: 30 });
     await processar();
     expect(fila[0].status).toBe(2);
-    expect(emailService.enviarEmailFila.mock.calls[0][0]).toMatchObject({
-      template: 'reserva_lembrete_cron', emails: [papel === 'morador' ? 'maria@alfa.local' : 'sind@alfa.local'], dados: payload
+    const envelope = emailService.enviarEmailFila.mock.calls[0][0];
+    expect(envelope).toMatchObject({ template: 'reserva_lembrete_cron', emails: [papel === 'morador' ? 'maria@alfa.local' : 'sind@alfa.local'] });
+    expect(envelope.dados).toEqual(payload);
+    expect(Object.keys(envelope.dados)).toHaveLength(14);
+    expect(JSON.stringify(emailService.enviarEmailFila.mock.calls[0])).not.toMatch(/_controle|id_espaco|"id_usuario"/);
+  });
+
+  test.each([
+    ['ausente', (p) => { const { _controle, ...resto } = p; return resto; }],
+    ['nulo', (p) => ({ ...p, _controle: null })],
+    ['id_espaco como string', (p) => ({ ...p, _controle: { ...p._controle, id_espaco: '5' } })],
+    ['id_usuario zero', (p) => ({ ...p, _controle: { ...p._controle, id_usuario: 0 } })],
+    ['versão desconhecida', (p) => ({ ...p, _controle: { ...p._controle, versao: 2 } })],
+    ['chave extra no bloco', (p) => ({ ...p, _controle: { ...p._controle, extra: 1 } })]
+  ])('metadados internos %s → 3 (PAYLOAD_INVALIDO), sem consultar a reserva e sem envio', async (_nome, adulterar) => {
+    const mundo = { ...clone(BASE), usuarios: [morador()] };
+    const linha = linhaDe(mundo, 77, 1);
+    const interno = payloadArmazenado(montarMensagem(linha, 'morador').payload, linha);
+    const { fila } = instalarFila({
+      itens: [{ id: 1, tipo: 'email', id_condominio: 1, id_usuario_destino: 30, modulo: 'cron_lembrete_reserva', payload: adulterar(interno), mensagem_bruta: 'x' }],
+      usuarios: mundo.usuarios
     });
+    await processar();
+    expect(fila[0]).toMatchObject({ status: 3, falha: 'PAYLOAD_INVALIDO' });
+    expect(callsMatching(/AND ea\.id = :id_reserva/)).toHaveLength(0);
+    expect(emailService.enviarEmailFila).not.toHaveBeenCalled();
   });
 
   test.each([
@@ -699,7 +725,12 @@ describe('cron_lembrete_reserva: revalidação da reserva e do destinatário no 
     ['morador', 'espaço renomeado', (m) => { m.espacos[5].nome = 'Churrasqueira'; }, 'RESERVA_ALTERADA'],
     ['morador', 'situação mudou depois do enfileiramento', (m) => { m.reservas[77].status = 1; }, 'RESERVA_ALTERADA'],
     ['sindico', 'condomínio desativado', (m) => { m.condominios[1].ativo = false; }, 'RESERVA_NAO_ELEGIVEL'],
-    ['morador', 'responsável trocado', (m) => { m.usuarios.push(morador({ id: 32, email: 'outro@alfa.local' })); m.reservas[77].id_usuario = 32; }, 'DESTINATARIO_NAO_AUTORIZADO'],
+    ['morador', 'responsável trocado', (m) => { m.usuarios.push(morador({ id: 32, email: 'outro@alfa.local' })); m.reservas[77].id_usuario = 32; }, 'RESERVA_ALTERADA'],
+    // Nomes, unidade e demais dados exibidos IDÊNTICOS: só os ids internos denunciam a troca.
+    ['morador', 'espaço trocado por outro com o mesmo nome', (m) => { m.espacos[6] = { id_condominio: 1, nome: 'Salão' }; m.reservas[77].id_espaco = 6; }, 'RESERVA_ALTERADA'],
+    ['sindico', 'espaço trocado por outro com o mesmo nome', (m) => { m.espacos[6] = { id_condominio: 1, nome: 'Salão' }; m.reservas[77].id_espaco = 6; }, 'RESERVA_ALTERADA'],
+    ['morador', 'morador trocado (mesmo nome e unidade)', (m) => { m.usuarios.push(morador({ id: 33 })); m.reservas[77].id_usuario = 33; }, 'RESERVA_ALTERADA'],
+    ['sindico', 'morador trocado (mesmo nome e unidade)', (m) => { m.usuarios.push(morador({ id: 33 })); m.reservas[77].id_usuario = 33; }, 'RESERVA_ALTERADA'],
     ['morador', 'morador desativado', (m) => { m.usuarios[0].status = 'inativo'; }, 'RESERVA_NAO_ELEGIVEL'],
     ['morador', 'morador sem e-mail válido', (m) => { m.usuarios[0].email = 'nao-e-email'; }, 'RESERVA_NAO_ELEGIVEL'],
     ['sindico', 'síndico rebaixado', (m) => { m.usuarios[1].tipo_perfil_id = 1; }, 'DESTINATARIO_NAO_AUTORIZADO'],

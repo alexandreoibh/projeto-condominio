@@ -27,6 +27,7 @@ const SELECT_RESERVA = `
   SELECT ea.id AS id_reserva,
          ea.id_condominio,
          ea.id_usuario,
+         ea.id_espaco,
          ea.status,
          ea.periodo_manha,
          ea.periodo_tarde,
