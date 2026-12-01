@@ -3,6 +3,7 @@ const { QueryTypes } = require('sequelize');
 const postgres = require('../database/postgres');
 const bankingProviderRegistry = require('../integrations/bankingProviderRegistry');
 const bankingGuard = require('../integrations/shared/bankingGuard');
+const { mensagemSegura, logSeguro } = require('../integrations/shared/erroBancario');
 const cobrancaBancariaRepository = require('../integrations/shared/cobrancaBancariaRepository');
 
 // Rede de segurança para o caso (raro, mas possível) de o webhook do banco
@@ -47,7 +48,7 @@ async function reconciliarCobrancasBancarias() {
       { type: QueryTypes.SELECT }
     );
   } catch (err) {
-    console.error('[reconciliarCobrancasBancarias] Erro ao buscar cobranças pendentes:', err?.message);
+    logSeguro('reconciliarCobrancasBancarias', err, { etapa: 'buscar_pendentes' });
     throw err;
   }
 
@@ -84,7 +85,7 @@ async function reconciliarCobrancasBancarias() {
       }
     } catch (err) {
       resumo.erros += 1;
-      console.error(`[reconciliarCobrancasBancarias] Erro ao reconciliar cobrança id=${cobranca.id}:`, err?.message);
+      logSeguro('reconciliarCobrancasBancarias', err, { id_cobranca: cobranca.id });
     }
   }
 
@@ -98,7 +99,7 @@ cron.schedule(
   () => {
     console.log('[reconciliarCobrancasBancarias] Iniciando reconciliação de cobranças bancárias...');
     reconciliarCobrancasBancarias().catch((err) =>
-      console.error('[reconciliarCobrancasBancarias] Erro inesperado:', err?.message)
+      logSeguro('reconciliarCobrancasBancarias', err, { etapa: 'agendada' })
     );
   },
   { timezone: 'America/Sao_Paulo' }

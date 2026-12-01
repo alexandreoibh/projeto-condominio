@@ -14,6 +14,7 @@ const crypto = require('crypto');
 const { reconciliarCobrancasBancarias, normalizarSituacaoProvider } = require('../task/reconciliarCobrancasBancarias');
 const { registrarAuditoria } = require('../helpers/auditoria');
 const { bloquearSeDesabilitado } = require('../integrations/shared/bankingGuard');
+const { mensagemSegura, logSeguro } = require('../integrations/shared/erroBancario');
 
 // ─── Segurança do webhook (auditoria 27/11/2026, F3) ─────────────────────────
 // Fail-closed: desativado por padrão. Só processa se TODAS valerem:
@@ -102,7 +103,8 @@ router.post('/reconciliar', cronQueueKeyGuard, bloquearSeDesabilitado, async (re
     const resumo = await reconciliarCobrancasBancarias();
     return res.status(200).json(resumo);
   } catch (err) {
-    return res.status(500).json({ message: 'Falha na reconciliação de cobranças.', detail: err.message });
+    logSeguro('reconciliar-cobrancas', err);
+    return res.status(500).json({ message: 'Falha na reconciliação de cobranças.' });
   }
 });
 
@@ -153,7 +155,7 @@ router.post('/:provider', _webhookGuard, bloquearSeDesabilitado, async (req, res
 
       await webhookLogRepository.marcarProcessado(logId, { status: 'processado' });
     } catch (err) {
-      await webhookLogRepository.marcarProcessado(logId, { status: 'erro', erroDetalhe: String(err?.message || 'erro').slice(0, 500) });
+      await webhookLogRepository.marcarProcessado(logId, { status: 'erro', erroDetalhe: mensagemSegura(err) });
     }
   })());
 });

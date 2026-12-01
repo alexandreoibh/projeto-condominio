@@ -2,6 +2,7 @@ const cron = require('node-cron');
 const { QueryTypes } = require('sequelize');
 const postgres = require('../database/postgres');
 const FinanceiroController = require('../controllers/financeiroController');
+const { mensagemSegura: mensagemBancariaSegura } = require('../integrations/shared/erroBancario');
 
 const financeiroController = new FinanceiroController();
 
@@ -178,7 +179,7 @@ async function gerarReceitasRotina({ limite = null } = {}) {
             }
           } catch (boletoErr) {
             resumo.boletos.falhas += 1;
-            console.error(`[gerarReceitasRotina] Erro ao emitir boleto automático para receita id=${idReceitaGerada}:`, boletoErr?.message);
+            console.error(`[gerarReceitasRotina] Erro ao emitir boleto automático para receita id=${idReceitaGerada}: ${mensagemBancariaSegura(boletoErr)}`);
           }
 
           // E-mail de cobrança ao morador (best-effort, nunca lança).

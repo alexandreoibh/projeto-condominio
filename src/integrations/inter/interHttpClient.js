@@ -1,9 +1,9 @@
 'use strict';
 
-const https = require('https');
 const fetch = require('node-fetch');
 const { obterBaseUrl } = require('./interConfig');
 const BankingHttpError = require('../shared/bankingHttpError');
+const transporte = require('../shared/transporteBancario');
 const bankingGuard = require('../shared/bankingGuard');
 
 /**
@@ -16,10 +16,8 @@ const bankingGuard = require('../shared/bankingGuard');
  * @param {string} chavePrivadaBase64
  */
 function _criarAgenteMtls(certificadoBase64, chavePrivadaBase64) {
-  return new https.Agent({
-    cert: Buffer.from(certificadoBase64, 'base64'),
-    key: Buffer.from(chavePrivadaBase64, 'base64'),
-  });
+  // B2.1.1: TLS validado explicitamente (>= 1.2), com ou sem certificado mTLS.
+  return transporte.criarAgente(certificadoBase64, chavePrivadaBase64);
 }
 
 // RESTRIÇÃO DE SEGURANÇA DELIBERADA (exigência de produto): o e-Morador só
@@ -96,6 +94,8 @@ async function requisitar({ ambiente, path, method, accessToken, certificadoBase
     });
   }
 
+  // B2.1.1: só o host oficial do ambiente, em https e sem porta.
+  transporte.validarDestino(url, obterBaseUrl(ambiente));
   let resp;
   try {
     resp = await fetch(url.toString(), {
@@ -107,9 +107,10 @@ async function requisitar({ ambiente, path, method, accessToken, certificadoBase
       },
       body: body ? JSON.stringify(body) : undefined,
       timeout: 15000,
+      ...transporte.OPCOES_FETCH, // B2.1.1: redirect 'error' (nada é reenviado a outro destino)
     });
   } catch (err) {
-    throw new BankingHttpError(`Falha de rede ao chamar Inter: ${err.message}`, { retryable: true });
+    throw transporte.erroDeRede(err);
   }
 
   const texto = await resp.text();
@@ -161,6 +162,8 @@ async function requisitarToken({ ambiente, clientId, clientSecret, certificadoBa
   });
   if (escopo) corpo.set('scope', escopo);
 
+  // B2.1.1: só o host oficial do ambiente, em https e sem porta.
+  transporte.validarDestino(url, obterBaseUrl(ambiente));
   let resp;
   try {
     resp = await fetch(url, {
@@ -169,9 +172,10 @@ async function requisitarToken({ ambiente, clientId, clientSecret, certificadoBa
       headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
       body: corpo.toString(),
       timeout: 15000,
+      ...transporte.OPCOES_FETCH, // B2.1.1: redirect 'error' (nada é reenviado a outro destino)
     });
   } catch (err) {
-    throw new BankingHttpError(`Falha de rede ao autenticar no Inter: ${err.message}`, { retryable: true });
+    throw transporte.erroDeRede(err);
   }
 
   const texto = await resp.text();

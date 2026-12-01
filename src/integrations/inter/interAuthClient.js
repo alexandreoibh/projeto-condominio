@@ -4,6 +4,7 @@ const { QueryTypes } = require('sequelize');
 const postgres = require('../../database/postgres');
 const credentialCipher = require('../shared/credentialCipher');
 const bankingGuard = require('../shared/bankingGuard');
+const { mensagemSegura } = require('../shared/erroBancario');
 const { requisitarToken } = require('./interHttpClient');
 
 // Sem escopo explícito, o Inter emite um access_token que não carrega
@@ -77,14 +78,18 @@ async function obterAccessToken(credencial) {
     throw new bankingGuard.BankingIntegrationInactiveError();
   }
 
+  // B2.1.1: o cache só vale para a MESMA versão do token gravada no banco.
+  // Reconexão/rotação (access_token_cifrado = NULL ou outro valor) o invalida
+  // em qualquer instância na próxima operação.
   const cacheado = cacheLocal.get(credencial.id);
-  if (cacheado && _tokenValido(cacheado.expiraEm)) {
+  if (cacheado && linhaAtual.access_token_cifrado && cacheado.cifrado === linhaAtual.access_token_cifrado
+    && _tokenValido(cacheado.expiraEm)) {
     return cacheado.accessToken;
   }
 
   if (linhaAtual?.access_token_cifrado && _tokenValido(linhaAtual.access_token_expira_em)) {
     const accessToken = credentialCipher.decrypt(linhaAtual.access_token_cifrado);
-    cacheLocal.set(credencial.id, { accessToken, expiraEm: linhaAtual.access_token_expira_em });
+    cacheLocal.set(credencial.id, { accessToken, expiraEm: linhaAtual.access_token_expira_em, cifrado: linhaAtual.access_token_cifrado });
     return accessToken;
   }
 
@@ -116,7 +121,7 @@ async function obterAccessToken(credencial) {
     }
   );
 
-  cacheLocal.set(credencial.id, { accessToken: resultado.access_token, expiraEm });
+  cacheLocal.set(credencial.id, { accessToken: resultado.access_token, expiraEm, cifrado: accessTokenCifrado });
   return resultado.access_token;
 }
 
@@ -137,7 +142,7 @@ async function testarConexao({ ambiente, clientId, clientSecret, certificadoBase
     await requisitarToken({ ambiente, clientId, clientSecret, certificadoBase64, chavePrivadaBase64, escopo: ESCOPO_PADRAO });
     return { ok: true };
   } catch (err) {
-    return { ok: false, erro: err.message };
+    return { ok: false, erro: mensagemSegura(err) }; // B2.1.1: sem detalhes internos
   }
 }
 

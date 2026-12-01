@@ -14,6 +14,7 @@ const { despacharTelegram, enviarTelegramFila } = require('../service/telegramDi
 const { RESULTADO: RESULTADO_ENVIO, sanitizarErro } = require('../service/dispatchResultado');
 const { resolverTemplateFila } = require('../helpers/templatesFila');
 const { exigeRevalidacao: exigeRevalidacaoDestinatarioCron, revalidar: revalidarDestinatarioCron } = require('../helpers/destinatarioCron');
+const { situacaoDe } = require('../integrations/shared/situacaoBancaria');
 const { waitUntil } = require('@vercel/functions');
 const { buildAvatarProxyUrl, buildConsumoImagemProxyUrl, buildDashboardImagemProxyUrl, getBlobReadToken, isAvatarProxyUrl, resolveBlobUrl, contentTypeImagemSegura, caminhoImagemValidoParaGravar } = require('../helpers/avatarProxy');
 const { normalizarCpf, cpfValido } = require('../helpers/cpf');
@@ -9923,13 +9924,11 @@ class CondominioController {
             LIMIT 1`,
           { replacements: { id: idUsuarioToken, id_condominio: idCondominioToken }, type: QueryTypes.SELECT }
         ),
+        // B2.1.1: só estado (ativo/status), nunca credenciais.
         postgres.query(
-          `SELECT 1
+          `SELECT ativo, status_conexao
              FROM "condominio-bh".tb_fin_integracao_bancaria
-            WHERE id_condominio = :id_condominio
-              AND ativo = true
-              AND status_conexao = 'ativo'
-            LIMIT 1`,
+            WHERE id_condominio = :id_condominio`,
           { replacements: { id_condominio: idCondominioToken }, type: QueryTypes.SELECT }
         )
       ]);
@@ -9945,7 +9944,12 @@ class CondominioController {
       // O boleto é registrado no CPF — usuários antigos podem ter "CPF técnico"
       // gerado (não passa nos dígitos), então a tela também pede correção.
       const cpfOk = cpfValido(cpf);
-      const integracaoAtiva = Boolean(integracaoRows && integracaoRows.length > 0);
+      // B2.1.1: "ativa" significa OPERACIONAL — com o interruptor bancário
+      // desligado, o boleto bancário não está disponível ao morador.
+      const linhasIntegracao = integracaoRows || [];
+      const situacaoBanco = situacaoDe(linhasIntegracao);
+      const integracaoAtiva = situacaoBanco === 'operacional'
+        && linhasIntegracao.some((l) => l.ativo === true && l.status_conexao === 'ativo');
 
       return res.status(200).json({
         id_unidade: idUnidade,
@@ -9953,6 +9957,7 @@ class CondominioController {
         cpf,
         cpf_valido: cpfOk,
         integracao_bancaria_ativa: integracaoAtiva,
+        integracao_bancaria_situacao: situacaoBanco,
         exibir_pergunta: integracaoAtiva && (unidadeNaoRespondeu || !cpfOk)
       });
     } catch (error) {

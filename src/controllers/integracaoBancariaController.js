@@ -6,7 +6,9 @@ const { registrarAuditoria } = require('../helpers/auditoria');
 const postgres = require('../database/postgres');
 const credentialCipher = require('../integrations/shared/credentialCipher');
 const bankingProviderRegistry = require('../integrations/bankingProviderRegistry');
-const { responderErroBancario } = require('../integrations/shared/bankingGuard');
+const { responderErroBancario, BankingIntegrationInactiveError } = require('../integrations/shared/bankingGuard');
+const { situacaoBancaria, estadoIntegracao } = require('../integrations/shared/situacaoBancaria');
+const { mensagemSegura, logSeguro } = require('../integrations/shared/erroBancario');
 
 const PERFIS_GESTAO = new Set(['Admin', 'Sindico', 'Sub-Sindico']);
 const AMBIENTES_VALIDOS = new Set(['sandbox', 'production']);
@@ -42,6 +44,8 @@ class IntegracaoBancariaController {
       ultimo_erro: row.ultimo_erro,
       ultima_verificacao_em: row.ultima_verificacao_em,
       ativo: row.ativo,
+      // B2.1.1: operacional | bloqueada (interruptor global) | inativa.
+      estado: estadoIntegracao(row),
       // undefined enquanto a migration 20260929000002 não for aplicada — as
       // leituras usam SELECT * justamente para não quebrar a listagem nesse caso.
       multa_percentual: row.multa_percentual != null ? Number(row.multa_percentual) : null,
@@ -63,9 +67,11 @@ class IntegracaoBancariaController {
         { replacements: { idCondominio: req.id_condominio }, type: QueryTypes.SELECT }
       );
 
-      return res.status(200).json({ data: rows.map((row) => this._serializar(row)) });
+      // B2.1.1: situação do condomínio (sem_integracao | inativa | bloqueada | operacional), aditiva.
+      const situacao = await situacaoBancaria(req.id_condominio);
+      return res.status(200).json({ data: rows.map((row) => this._serializar(row)), situacao });
     } catch (error) {
-      return res.status(500).json({ message: 'Falha ao listar integrações bancárias.', detail: error.message });
+      return res.status(500).json({ message: 'Falha ao listar integrações bancárias.', detail: mensagemSegura(error) });
     }
   }
 
@@ -193,7 +199,8 @@ class IntegracaoBancariaController {
       return res.status(200).json({ data: this._serializar(linhaFinal) });
     } catch (error) {
       if (responderErroBancario(res, error)) return undefined; // B2.1: 503/409 neutros
-      return res.status(500).json({ message: 'Falha ao conectar integração bancária.', detail: error.message });
+      logSeguro('integracao-bancaria', error);
+      return res.status(500).json({ message: 'Falha ao conectar integração bancária.', detail: mensagemSegura(error) });
     }
   }
 
@@ -302,7 +309,8 @@ class IntegracaoBancariaController {
       return res.status(200).json({ data: this._serializar(linhaFinal) });
     } catch (error) {
       if (responderErroBancario(res, error)) return undefined; // B2.1: 503/409 neutros
-      return res.status(500).json({ message: 'Falha ao conectar integração bancária.', detail: error.message });
+      logSeguro('integracao-bancaria', error);
+      return res.status(500).json({ message: 'Falha ao conectar integração bancária.', detail: mensagemSegura(error) });
     }
   }
 
@@ -416,7 +424,8 @@ class IntegracaoBancariaController {
       return res.status(200).json({ data: this._serializar(linhaFinal) });
     } catch (error) {
       if (responderErroBancario(res, error)) return undefined; // B2.1: 503/409 neutros
-      return res.status(500).json({ message: 'Falha ao conectar integração bancária.', detail: error.message });
+      logSeguro('integracao-bancaria', error);
+      return res.status(500).json({ message: 'Falha ao conectar integração bancária.', detail: mensagemSegura(error) });
     }
   }
 
@@ -429,11 +438,13 @@ class IntegracaoBancariaController {
       const id = this._normalizarTextoOuNull(req.params.id);
       const [credencial] = await postgres.query(
         `SELECT * FROM "condominio-bh".tb_fin_integracao_bancaria
-          WHERE id = :id AND id_condominio = :idCondominio AND ativo = true`,
+          WHERE id = :id AND id_condominio = :idCondominio`,
         { replacements: { id, idCondominio: req.id_condominio }, type: QueryTypes.SELECT }
       );
 
       if (!credencial) return res.status(404).json({ message: 'Integração não encontrada.' });
+      // B2.1.1: cadastrada mas inativa → 409 (antes: 404), sem decifrar nada.
+      if (credencial.ativo !== true) return responderErroBancario(res, new BankingIntegrationInactiveError()) && undefined;
 
       const provider = bankingProviderRegistry.getProvider(credencial.provider);
       const teste = await provider.testarConexao({
@@ -462,7 +473,8 @@ class IntegracaoBancariaController {
       return res.status(200).json({ ok: teste.ok, erro: teste.ok ? undefined : teste.erro });
     } catch (error) {
       if (responderErroBancario(res, error)) return undefined; // B2.1: 503/409 neutros
-      return res.status(500).json({ message: 'Falha ao testar integração bancária.', detail: error.message });
+      logSeguro('integracao-bancaria', error);
+      return res.status(500).json({ message: 'Falha ao testar integração bancária.', detail: mensagemSegura(error) });
     }
   }
 
@@ -473,11 +485,13 @@ class IntegracaoBancariaController {
       const id = this._normalizarTextoOuNull(req.params.id);
       const [credencial] = await postgres.query(
         `SELECT * FROM "condominio-bh".tb_fin_integracao_bancaria
-          WHERE id = :id AND id_condominio = :idCondominio AND ativo = true`,
+          WHERE id = :id AND id_condominio = :idCondominio`,
         { replacements: { id, idCondominio: req.id_condominio }, type: QueryTypes.SELECT }
       );
 
       if (!credencial) return res.status(404).json({ message: 'Integração não encontrada.' });
+      // B2.1.1: cadastrada mas inativa → 409 (antes: 404), sem decifrar nada.
+      if (credencial.ativo !== true) return responderErroBancario(res, new BankingIntegrationInactiveError()) && undefined;
 
       const provider = bankingProviderRegistry.getProvider(credencial.provider);
       const resultado = await provider.consultarSaldo(credencial);
@@ -490,7 +504,8 @@ class IntegracaoBancariaController {
       });
     } catch (error) {
       if (responderErroBancario(res, error)) return undefined; // B2.1: 503/409 neutros
-      return res.status(502).json({ message: 'Falha ao consultar saldo bancário.', detail: error.message });
+      logSeguro('integracao-bancaria', error);
+      return res.status(502).json({ message: 'Falha ao consultar saldo bancário.', detail: mensagemSegura(error) });
     }
   }
 
@@ -508,11 +523,13 @@ class IntegracaoBancariaController {
 
       const [credencial] = await postgres.query(
         `SELECT * FROM "condominio-bh".tb_fin_integracao_bancaria
-          WHERE id = :id AND id_condominio = :idCondominio AND ativo = true`,
+          WHERE id = :id AND id_condominio = :idCondominio`,
         { replacements: { id, idCondominio: req.id_condominio }, type: QueryTypes.SELECT }
       );
 
       if (!credencial) return res.status(404).json({ message: 'Integração não encontrada.' });
+      // B2.1.1: cadastrada mas inativa → 409 (antes: 404), sem decifrar nada.
+      if (credencial.ativo !== true) return responderErroBancario(res, new BankingIntegrationInactiveError()) && undefined;
 
       const provider = bankingProviderRegistry.getProvider(credencial.provider);
       const transacoes = await provider.consultarExtrato(credencial, dataInicio, dataFim);
@@ -528,7 +545,8 @@ class IntegracaoBancariaController {
       return res.status(200).json({ data: transacoes });
     } catch (error) {
       if (responderErroBancario(res, error)) return undefined; // B2.1: 503/409 neutros
-      return res.status(502).json({ message: 'Falha ao consultar extrato bancário.', detail: error.message });
+      logSeguro('integracao-bancaria', error);
+      return res.status(502).json({ message: 'Falha ao consultar extrato bancário.', detail: mensagemSegura(error) });
     }
   }
 
@@ -600,7 +618,7 @@ class IntegracaoBancariaController {
 
       return res.status(200).json({ data: this._serializar(linhaFinal) });
     } catch (error) {
-      return res.status(500).json({ message: 'Falha ao atualizar regras de cobrança.', detail: error.message });
+      return res.status(500).json({ message: 'Falha ao atualizar regras de cobrança.', detail: mensagemSegura(error) });
     }
   }
 
@@ -629,7 +647,7 @@ class IntegracaoBancariaController {
 
       return res.status(200).json({ message: 'Integração desativada.' });
     } catch (error) {
-      return res.status(500).json({ message: 'Falha ao desativar integração bancária.', detail: error.message });
+      return res.status(500).json({ message: 'Falha ao desativar integração bancária.', detail: mensagemSegura(error) });
     }
   }
 }

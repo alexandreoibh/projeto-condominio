@@ -109,4 +109,48 @@ descrever('contenção bancária em PostgreSQL real', () => {
       delete process.env.BANKING_INTEGRATIONS_ENABLED;
     }
   });
+
+  // ── B2.1.1 ────────────────────────────────────────────────────────────────
+  const criarRes = () => ({ statusCode: null, body: null, status(c) { this.statusCode = c; return this; }, json(b) { this.body = b; return this; },
+    setHeader() {}, send(b) { this.body = b; return this; } });
+  const reqSindico = (idReceita) => ({ id_condominio: 1, IdPerfil: 3, idcliente: 20, params: { id: String(idReceita) }, body: { motivo: 'x' } });
+
+  test('B2.1.1: PDF e cancelamento com integração INATIVA (SQL real) → 409, sem decifrar e sem alterar a cobrança', async () => {
+    process.env.BANKING_INTEGRATIONS_ENABLED = 'true';
+    const FinanceiroController = require('../../src/controllers/financeiroController');
+    const controller = new FinanceiroController();
+    const decrypt = jest.spyOn(credentialCipher, 'decrypt');
+    try {
+      for (const metodo of ['consultarBoletoBancarioPdf', 'cancelarBoletoBancario']) {
+        const res = criarRes();
+        await controller[metodo](reqSindico(11), res); // receita 11 → cobrança da integração 2 (inativa)
+        expect([metodo, res.statusCode, res.body]).toEqual([metodo, 409, { message: 'Integração bancária inativa.', codigo: 'BANKING_INTEGRATION_INACTIVE' }]);
+      }
+      expect(decrypt).not.toHaveBeenCalled();
+      expect(global.fetch).not.toHaveBeenCalled();
+      const [cb] = await q(`SELECT situacao FROM ${S}.tb_fin_cobranca_bancaria WHERE id_externo = 'ext-inativa'`);
+      expect(cb.situacao).toBe('emitida');
+    } finally {
+      decrypt.mockRestore();
+      delete process.env.BANKING_INTEGRATIONS_ENABLED;
+    }
+  });
+
+  test('B2.1.1: rotação/reconexão (token zerado no banco) invalida o cache do token da instância', async () => {
+    process.env.BANKING_INTEGRATIONS_ENABLED = 'true';
+    try {
+      const { obterAccessToken } = require('../../src/integrations/inter/interAuthClient');
+      const [linha] = await q(`SELECT * FROM ${S}.tb_fin_integracao_bancaria WHERE id = 1`);
+      const oauth = () => global.fetch.mock.calls.filter((c) => String(c[0]).includes('/oauth/')).length;
+      await obterAccessToken(linha);
+      const depoisPrimeiro = oauth();
+      await obterAccessToken(linha);
+      expect(oauth()).toBe(depoisPrimeiro); // mesma versão do token → cache usado
+      await sequelize.query(`UPDATE ${S}.tb_fin_integracao_bancaria SET access_token_cifrado = NULL, access_token_expira_em = NULL WHERE id = 1`);
+      await obterAccessToken(linha);
+      expect(oauth()).toBe(depoisPrimeiro + 1); // reconexão → novo OAuth, cache antigo descartado
+    } finally {
+      delete process.env.BANKING_INTEGRATIONS_ENABLED;
+    }
+  });
 });

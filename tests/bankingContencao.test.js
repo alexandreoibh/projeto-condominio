@@ -179,12 +179,15 @@ describe('caminhos sem HTTP', () => {
       id_usuario: 10, id_unidade: null, morador_nome: 'Maria', morador_sobrenome: 'Souza', morador_cpf: '00000000000',
       condominio_cep: '30000000', condominio_logradouro: 'Rua A', condominio_numero: '1', condominio_bairro: 'B', condominio_cidade: 'BH', condominio_uf: 'MG'
     }]);
+    // B2.1.1: a situação é lida só pela coluna ativo (integração ativa → bloqueada).
+    on(/SELECT ativo FROM "condominio-bh"\.tb_fin_integracao_bancaria/, () => [{ ativo: true }]);
     const r = await new FinanceiroController()._emitirBoletoBancarioParaReceita({ idCondominio: 1, idReceita: 3, idUsuarioSolicitante: 20 });
     expect(r).toEqual({ ok: false, status: 503, message: 'Integração bancária temporariamente indisponível.' });
     const falha = callsMatching(/INSERT INTO "condominio-bh"\.tb_fin_cobranca_bancaria/);
     expect(falha).toHaveLength(1);
     expect(falha[0].sql).toMatch(/'erro'/);
-    expect(callsMatching(/tb_fin_integracao_bancaria/)).toHaveLength(0);
+    // Credenciais nunca lidas (sem SELECT * na tabela de integração).
+    expect(callsMatching(/SELECT \* FROM "condominio-bh"\.tb_fin_integracao_bancaria/)).toHaveLength(0);
     semComunicacaoBancaria();
   });
 });

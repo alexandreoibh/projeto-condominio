@@ -12,6 +12,8 @@ const { despacharEmail } = require('../service/emailDispatchService');
 const { waitUntil } = require('@vercel/functions');
 const bankingProviderRegistry = require('../integrations/bankingProviderRegistry');
 const bankingGuard = require('../integrations/shared/bankingGuard');
+const { situacaoBancaria } = require('../integrations/shared/situacaoBancaria');
+const { mensagemSegura: mensagemBancariaSegura, logSeguro: logBancarioSeguro } = require('../integrations/shared/erroBancario');
 
 const PERFIS_GESTAO = new Set(['Admin', 'Sindico', 'Sub-Sindico']);
 
@@ -442,7 +444,7 @@ class FinanceiroController {
           idCondominio,
           idReceita: receitaCriada.id,
           idUsuarioSolicitante: this._toInt(req.idcliente, null),
-        }).catch((error) => ({ ok: false, status: 502, message: error.message }));
+        }).catch((error) => ({ ok: false, status: 502, message: mensagemBancariaSegura(error) }));
 
         if (resultadoBoleto.ok) {
           boletoBancario = resultadoBoleto.data;
@@ -633,7 +635,7 @@ class FinanceiroController {
             idCondominio,
             idReceita: id,
             idUsuarioSolicitante: this._toInt(req.idcliente, null),
-          }).catch((error) => ({ ok: false, status: 502, message: error.message }));
+          }).catch((error) => ({ ok: false, status: 502, message: mensagemBancariaSegura(error) }));
 
           if (resultadoBoleto.ok) {
             boletoBancario = resultadoBoleto.data;
@@ -870,13 +872,19 @@ class FinanceiroController {
       });
     }
 
-    // B2.1: interruptor desligado → registra a falha localmente (mesmo padrão
-    // de "sem integração ativa"), sem ler credenciais nem chamar o banco.
-    if (!bankingGuard.habilitado()) {
+    // B2.1.1: situação ANTES de ler credenciais (só a coluna ativo) — distingue
+    // condomínio sem integração, integração inativa e interruptor desligado.
+    // Em todos os casos a falha é registrada localmente, sem chamar o banco.
+    const situacaoBanco = await situacaoBancaria(idCondominio);
+    if (situacaoBanco !== 'operacional') {
+      const [statusFalha, mensagemFalha] = {
+        sem_integracao: [422, 'Nenhuma integração bancária ativa para este condomínio.'],
+        inativa: [422, 'Integração bancária inativa.'],
+        bloqueada: [503, 'Integração bancária temporariamente indisponível.'],
+      }[situacaoBanco];
       return await this._registrarFalhaEmissaoBoleto({
         idCondominio, idReceita, valor: Number(receita.valor || 0) + Number(receita.valor_fundo_reserva || 0),
-        dataVencimento: receita.data_vencimento, status: 503,
-        message: 'Integração bancária temporariamente indisponível.',
+        dataVencimento: receita.data_vencimento, status: statusFalha, message: mensagemFalha,
       });
     }
 
@@ -960,7 +968,7 @@ class FinanceiroController {
         idCondominio, idReceita, idIntegracao: credencial.id, provider: credencial.provider,
         valor: valorTotal, dataVencimento: dadosCobranca.dataVencimento,
         payloadEmissao: dadosCobranca, status: 502,
-        message: `Falha ao emitir boleto bancário: ${error.message}`,
+        message: `Falha ao emitir boleto bancário: ${mensagemBancariaSegura(error)}`,
       });
     }
 
@@ -1124,7 +1132,7 @@ class FinanceiroController {
           payload.boleto_pdf_base64 = pdfBuffer.toString('base64');
           payload.boleto_pdf_nome = `boleto-${receita.unidade || idReceita}-${competencia || 'receita'}.pdf`;
         } catch (pdfErr) {
-          console.warn(`[receitaCobrancaEmail] PDF do boleto indisponível para receita id=${idReceita}, enviando sem anexo:`, pdfErr?.message);
+          console.warn(`[receitaCobrancaEmail] PDF do boleto indisponível para receita id=${idReceita}, enviando sem anexo: ${mensagemBancariaSegura(pdfErr)}`);
         }
       }
 
@@ -1172,7 +1180,8 @@ class FinanceiroController {
       return res.status(200).json({ data: resultado.data });
     } catch (error) {
       if (bankingGuard.responderErroBancario(res, error)) return undefined;
-      return res.status(502).json({ message: 'Falha ao emitir boleto bancário.', detail: error.message });
+      logBancarioSeguro('boleto-bancario', error, { operacao: 'emitir' });
+      return res.status(502).json({ message: 'Falha ao emitir boleto bancário.', detail: mensagemBancariaSegura(error) });
     }
   }
 
@@ -1225,7 +1234,7 @@ class FinanceiroController {
 
       return res.status(200).json({ data: cobranca });
     } catch (error) {
-      return res.status(500).json({ message: 'Falha ao consultar boleto bancário.', detail: error.message });
+      return res.status(500).json({ message: 'Falha ao consultar boleto bancário.', detail: mensagemBancariaSegura(error) });
     }
   }
 
@@ -1268,7 +1277,8 @@ class FinanceiroController {
       return res.status(200).send(pdfBuffer);
     } catch (error) {
       if (bankingGuard.responderErroBancario(res, error)) return undefined;
-      return res.status(502).json({ message: 'Falha ao gerar PDF do boleto bancário.', detail: error.message });
+      logBancarioSeguro('boleto-bancario', error, { operacao: 'pdf' });
+      return res.status(502).json({ message: 'Falha ao gerar PDF do boleto bancário.', detail: mensagemBancariaSegura(error) });
     }
   }
 
@@ -1320,7 +1330,8 @@ class FinanceiroController {
       return res.status(200).json({ message: 'Boleto cancelado com sucesso.' });
     } catch (error) {
       if (bankingGuard.responderErroBancario(res, error)) return undefined;
-      return res.status(502).json({ message: 'Falha ao cancelar boleto bancário.', detail: error.message });
+      logBancarioSeguro('boleto-bancario', error, { operacao: 'cancelar' });
+      return res.status(502).json({ message: 'Falha ao cancelar boleto bancário.', detail: mensagemBancariaSegura(error) });
     }
   }
 
