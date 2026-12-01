@@ -11,6 +11,9 @@ const { responderErroBancario, BankingIntegrationInactiveError } = bankingGuard;
 const { situacaoBancaria, estadoIntegracao } = require('../integrations/shared/situacaoBancaria');
 const { codigoErroBancario, ultimoErroExibivel, logSeguro } = require('../integrations/shared/erroBancario');
 const normalizacao = require('../integrations/shared/normalizacaoBancaria');
+const { revogarIntegracao, RevogacaoError } = require('../integrations/shared/revogacaoCredenciais');
+
+const CODIGO_REVOGADA = 'BANKING_CREDENTIALS_REVOKED';
 
 const PERFIS_GESTAO = new Set(['Admin', 'Sindico', 'Sub-Sindico']);
 const AMBIENTES_VALIDOS = new Set(['sandbox', 'production']);
@@ -464,6 +467,8 @@ class IntegracaoBancariaController {
       if (!credencial) return res.status(404).json({ message: 'Integração não encontrada.' });
       // B2.1.1: cadastrada mas inativa → 409 (antes: 404), sem decifrar nada.
       if (credencial.ativo !== true) return responderErroBancario(res, new BankingIntegrationInactiveError()) && undefined;
+      // B2.2: revogada/incompleta nunca é testada (409, sem decifrar).
+      bankingGuard.exigirCredenciaisCompletas(credencial);
 
       const provider = bankingProviderRegistry.getProvider(credencial.provider);
       const teste = await provider.testarConexao({
@@ -478,7 +483,7 @@ class IntegracaoBancariaController {
         `UPDATE "condominio-bh".tb_fin_integracao_bancaria
             SET status_conexao = :status, ultimo_erro = :ultimoErro,
                 ultima_verificacao_em = NOW(), updated_at = NOW()
-          WHERE id = :id`,
+          WHERE id = :id AND ativo = true`, // B2.2: não sobrescreve 'revogada' se revogada durante o teste
         {
           replacements: {
             id: credencial.id,
@@ -658,25 +663,31 @@ class IntegracaoBancariaController {
     try {
       if (!this._isGestor(req)) return res.status(403).json({ message: 'Acesso negado.' });
 
-      const id = this._normalizarTextoOuNull(req.params.id);
-      const [result] = await postgres.query(
-        `UPDATE "condominio-bh".tb_fin_integracao_bancaria
-            SET ativo = false, updated_at = NOW()
-          WHERE id = :id AND id_condominio = :idCondominio
-          RETURNING id`,
-        { replacements: { id, idCondominio: req.id_condominio }, type: QueryTypes.UPDATE }
-      );
+      const idTexto = this._normalizarTextoOuNull(req.params.id);
+      if (!idTexto || !/^\d{1,10}$/.test(idTexto)) return res.status(404).json({ message: 'Integração não encontrada.' });
+      const id = Number(idTexto);
 
-      if (result && result.length > 0) {
-        await registrarAuditoria({ req, acao: 'integracao_desativada', entidade: 'integracao_bancaria', entidadeId: id });
-      }
+      // B2.2: desativação + eliminação das credenciais numa única transação
+      // (local: não depende do interruptor; nada é decifrado).
+      const resultado = await revogarIntegracao({ id, idCondominio: req.id_condominio });
+      if (!resultado.encontrada) return res.status(404).json({ message: 'Integração não encontrada.' });
 
-      if (!result || result.length === 0) {
-        return res.status(404).json({ message: 'Integração não encontrada.' });
-      }
+      // Depois do commit (registrarAuditoria não participa de transação). Sem valores sensíveis.
+      await registrarAuditoria({
+        req,
+        acao: 'integracao_desativada',
+        entidade: 'integracao_bancaria',
+        entidadeId: id,
+        detalhes: { provider: resultado.provider, credenciais_eliminadas: true, efeito: resultado.efeito }
+      });
 
-      return res.status(200).json({ message: 'Integração desativada.' });
+      return res.status(200).json({ message: 'Integração desativada.', codigo: CODIGO_REVOGADA, credenciais_eliminadas: true });
     } catch (error) {
+      if (error instanceof RevogacaoError) {
+        logSeguro('integracao-bancaria-revogacao', error, { sqlstate: error.sqlstate });
+        return res.status(error.status).json({ message: error.message, codigo: error.codigo });
+      }
+      logSeguro('integracao-bancaria-revogacao', error);
       return res.status(500).json({ message: 'Falha ao desativar integração bancária.', codigo: codigoErroBancario(error) });
     }
   }

@@ -9,6 +9,7 @@ const crypto = require('crypto');
 const request = require('supertest');
 const app = require('../src/app');
 const fakeDb = require('./helpers/fakeDb');
+const { simularReleitura } = require('./helpers/bankingReleitura');
 const { sessao, PERFIL } = require('./helpers/tokens');
 const credentialCipher = require('../src/integrations/shared/credentialCipher');
 const { ultimoErroExibivel } = require('../src/integrations/shared/erroBancario');
@@ -57,7 +58,7 @@ function mundo({ receita = {}, situacoes = [{ ativo: true }], credencial = integ
   on(/FROM "condominio-bh"\.tb_fin_receitas r\b/, () => [{ ...RECEITA, ...receita }]);
   on(/SELECT ativo FROM "condominio-bh"\.tb_fin_integracao_bancaria/, () => situacoes);
   on(/SELECT \* FROM "condominio-bh"\.tb_fin_integracao_bancaria\s+WHERE id_condominio = :idCondominio AND ativo = true AND status_conexao = 'ativo'/, () => (credencial ? [credencial] : []));
-  on(/SELECT access_token_cifrado, access_token_expira_em, ativo/, () => [{ access_token_cifrado: null, access_token_expira_em: null, ativo: true }]);
+  simularReleitura(credencial);
 }
 const emitir = () => request(app).post('/api/condominio/financeiro/receitas/3/boleto-bancario').set('Authorization', `Bearer ${sindico()}`);
 

@@ -64,7 +64,7 @@ function getProvider(nomeProvider) {
 // ── Barreira central (contenção B2.1) ─────────────────────────────────────
 // Todo método passa pelo interruptor global antes de qualquer código do
 // provider (decifragem, OAuth, rede). Métodos que recebem a linha da
-// integração exigem também `ativo === true`. Nenhum controller/worker
+// integração exigem também `ativo === true` e (B2.2) credenciais completas. Nenhum controller/worker
 // futuro consegue contornar isto chamando getProvider().
 const METODOS_COM_CREDENCIAL = new Set([
   'emitirCobranca', 'consultarCobranca', 'cancelarCobranca', 'consultarCobrancaPdf', 'consultarSaldo', 'consultarExtrato'
@@ -75,7 +75,10 @@ function _proteger(provider) {
   for (const [metodo, fn] of Object.entries(provider)) {
     protegido[metodo] = async (...args) => {
       bankingGuard.exigirHabilitado();
-      if (METODOS_COM_CREDENCIAL.has(metodo)) bankingGuard.exigirIntegracaoAtiva(args[0]);
+      if (METODOS_COM_CREDENCIAL.has(metodo)) {
+        bankingGuard.exigirIntegracaoAtiva(args[0]);
+        bankingGuard.exigirCredenciaisCompletas(args[0]); // B2.2: revogada/incompleta → 409, sem decifrar
+      }
       return fn(...args);
     };
   }

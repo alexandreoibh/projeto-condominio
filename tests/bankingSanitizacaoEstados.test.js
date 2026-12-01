@@ -8,6 +8,7 @@ const crypto = require('crypto');
 const request = require('supertest');
 const app = require('../src/app');
 const fakeDb = require('./helpers/fakeDb');
+const { simularReleitura } = require('./helpers/bankingReleitura');
 const { sessao, PERFIL } = require('./helpers/tokens');
 const credentialCipher = require('../src/integrations/shared/credentialCipher');
 const BankingHttpError = require('../src/integrations/shared/bankingHttpError');
@@ -90,7 +91,7 @@ describe('mensagemSegura / logSeguro', () => {
 describe('rotas bancárias não vazam detalhes', () => {
   beforeEach(() => {
     on(/SELECT \* FROM "condominio-bh"\.tb_fin_integracao_bancaria\s+WHERE id = :id AND id_condominio = :idCondominio`?/, () => [linha()]);
-    on(/SELECT access_token_cifrado, access_token_expira_em, ativo/, () => [{ access_token_cifrado: null, access_token_expira_em: null, ativo: true }]);
+    simularReleitura(linha());
   });
 
   test('saldo: erro de negócio do banco chega limpo ao síndico; logs sem a mensagem', async () => {

@@ -34,12 +34,19 @@ async function obterAccessToken(credencial) {
   // início da operação → não usa token em cache, não renova, não decifra.
   // Também serve para ver se outra instância já renovou o token.
   const [linhaAtual] = await postgres.query(
-    `SELECT access_token_cifrado, access_token_expira_em, ativo
+    `SELECT access_token_cifrado, access_token_expira_em, ativo, provider, ambiente,
+            client_id, client_secret_cifrado, certificado_cifrado, chave_privada_cifrada
        FROM "condominio-bh".tb_fin_integracao_bancaria
       WHERE id = :id`,
     { replacements: { id: credencial.id }, type: QueryTypes.SELECT }
   );
   if (!linhaAtual || linhaAtual.ativo !== true) {
+    cacheLocal.delete(credencial.id);
+    throw new bankingGuard.BankingIntegrationInactiveError();
+  }
+  // B2.2: credenciais completas na linha RELIDA. Integração revogada
+  // (credenciais eliminadas) ou incompleta → 409, sem cache, sem decifrar.
+  if (!bankingGuard.credenciaisCompletas(linhaAtual)) {
     cacheLocal.delete(credencial.id);
     throw new bankingGuard.BankingIntegrationInactiveError();
   }
@@ -59,13 +66,13 @@ async function obterAccessToken(credencial) {
     return accessToken;
   }
 
-  const certificadoBase64 = credentialCipher.decrypt(credencial.certificado_cifrado);
-  const chavePrivadaBase64 = credentialCipher.decrypt(credencial.chave_privada_cifrada);
-  const clientSecret = credentialCipher.decrypt(credencial.client_secret_cifrado);
+  const certificadoBase64 = credentialCipher.decrypt(linhaAtual.certificado_cifrado);
+  const chavePrivadaBase64 = credentialCipher.decrypt(linhaAtual.chave_privada_cifrada);
+  const clientSecret = credentialCipher.decrypt(linhaAtual.client_secret_cifrado);
 
   const resultado = await requisitarToken({
-    ambiente: credencial.ambiente,
-    clientId: credencial.client_id,
+    ambiente: linhaAtual.ambiente,
+    clientId: linhaAtual.client_id,
     clientSecret,
     certificadoBase64,
     chavePrivadaBase64,
@@ -74,17 +81,25 @@ async function obterAccessToken(credencial) {
   const expiraEm = new Date(Date.now() + resultado.expires_in * 1000);
   const accessTokenCifrado = credentialCipher.encrypt(resultado.access_token);
 
-  await postgres.query(
+  // B2.2: só persiste se a integração continua ativa e com credenciais (a
+  // revogação pode ter ocorrido durante o OAuth). 0 linhas → token descartado.
+  const [persistidas] = await postgres.query(
     `UPDATE "condominio-bh".tb_fin_integracao_bancaria
         SET access_token_cifrado = :accessTokenCifrado,
             access_token_expira_em = :expiraEm,
             updated_at = NOW()
-      WHERE id = :id`,
+      WHERE id = :id AND ativo = true AND client_secret_cifrado IS NOT NULL
+      RETURNING id`,
     {
       replacements: { id: credencial.id, accessTokenCifrado, expiraEm },
       type: QueryTypes.UPDATE,
     }
   );
+
+  if (!Array.isArray(persistidas) || persistidas.length === 0) {
+    cacheLocal.delete(credencial.id);
+    throw new bankingGuard.BankingIntegrationInactiveError();
+  }
 
   cacheLocal.set(credencial.id, { accessToken: resultado.access_token, expiraEm, cifrado: accessTokenCifrado });
   return resultado.access_token;
@@ -113,4 +128,11 @@ async function testarConexao({ ambiente, clientId, clientSecret, certificadoBase
   }
 }
 
-module.exports = { obterAccessToken, testarConexao };
+/** B2.2: descarta o token em memória desta instância (revogação/desativação). */
+function invalidarCache(idIntegracao) {
+  cacheLocal.delete(idIntegracao);
+  cacheLocal.delete(Number(idIntegracao));
+  cacheLocal.delete(String(idIntegracao));
+}
+
+module.exports = { obterAccessToken, testarConexao, invalidarCache };

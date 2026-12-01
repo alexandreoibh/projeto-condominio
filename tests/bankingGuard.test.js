@@ -7,6 +7,7 @@
 
 const crypto = require('crypto');
 const fakeDb = require('./helpers/fakeDb');
+const { simularReleitura } = require('./helpers/bankingReleitura');
 const bankingGuard = require('../src/integrations/shared/bankingGuard');
 const credentialCipher = require('../src/integrations/shared/credentialCipher');
 const registry = require('../src/integrations/bankingProviderRegistry');
@@ -151,8 +152,7 @@ describe('camada final: clients HTTP/OAuth e decifragem', () => {
   test('com "true" e integração ativa o fluxo segue até o banco (mock): token + saldo', async () => {
     const cred = credencial({ id: 201 });
     definirFlag('true');
-    on(/SELECT access_token_cifrado, access_token_expira_em, ativo/, () => [{ access_token_cifrado: null, access_token_expira_em: null, ativo: true }]);
-    on(/UPDATE "condominio-bh"\.tb_fin_integracao_bancaria/, () => [[], 1]);
+    simularReleitura(cred);
     const resposta = (corpo) => ({ ok: true, status: 200, text: async () => JSON.stringify(corpo) });
     global.fetch = jest.fn()
       .mockResolvedValueOnce(resposta({ access_token: 'token-ficticio', expires_in: 3600 }))

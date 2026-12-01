@@ -208,10 +208,12 @@ describe('interruptor desligado: operações locais preservadas, sem comunicaç�
 
   test('desativação administrativa local (DELETE) funciona', async () => {
     on(/SELECT senha_hash FROM/, () => [{ senha_hash: HASH }]);
-    on(/SET ativo = false/, () => [[{ id: 5 }], 1]);
+    on(/FOR UPDATE/, () => [{ id: 5, provider: 'inter', ativo: true, possui_credenciais: true }]);
+    on(/SET ativo = false,\s+client_id = NULL/, () => [[{ id: 5 }], 1]);
     const res = await auth(request(app).delete(`${BASE}/5`), sindico()).send({ senha_atual: SENHA });
     expect(res.status).toBe(200);
-    expect(callsMatching(/SET ativo = false, updated_at = NOW\(\)\s+WHERE id = :id AND id_condominio = :idCondominio/)).toHaveLength(1);
+    // B2.2: desativação + eliminação das credenciais, no escopo do condomínio.
+    expect(callsMatching(/SET ativo = false,\s+client_id = NULL[\s\S]*WHERE id = :id AND id_condominio = :idCondominio/)).toHaveLength(1);
     semComunicacaoBancaria();
   });
 

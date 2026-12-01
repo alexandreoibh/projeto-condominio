@@ -177,7 +177,7 @@ describe('interruptor desligado: consultas locais disponíveis, bloqueio global 
   beforeEach(() => {
     on(/SELECT senha_hash FROM/, () => [{ senha_hash: HASH }]);
     on(/FROM "condominio-bh"\.tb_fin_integracao_bancaria/, () => [linha()]);
-    on(/SET ativo = false, updated_at = NOW\(\)/, () => [[{ id: 5 }], 1]); // desativação (QueryTypes.UPDATE)
+    on(/SET ativo = false,\s+client_id = NULL/, () => [[{ id: 5 }], 1]); // B2.2: revogação (QueryTypes.UPDATE)
   });
 
   test.each(DESLIGADOS.map((f) => [String(f), f]))('PUT /:id e DELETE /:id (locais) não retornam 503 — interruptor=%s', async (_r, flag) => {

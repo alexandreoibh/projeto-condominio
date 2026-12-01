@@ -9,6 +9,7 @@ const crypto = require('crypto');
 const request = require('supertest');
 const app = require('../src/app');
 const fakeDb = require('./helpers/fakeDb');
+const { simularReleitura } = require('./helpers/bankingReleitura');
 const { sessao, PERFIL } = require('./helpers/tokens');
 const credentialCipher = require('../src/integrations/shared/credentialCipher');
 const n = require('../src/integrations/shared/normalizacaoBancaria');
@@ -150,7 +151,7 @@ describe('rotas de saldo e extrato', () => {
       certificado_cifrado: credentialCipher.encrypt('Y2VydA=='),
       chave_privada_cifrada: credentialCipher.encrypt('a2V5')
     };
-    on(/SELECT access_token_cifrado, access_token_expira_em, ativo/, () => [{ access_token_cifrado: null, access_token_expira_em: null, ativo: true }]);
+    simularReleitura({ id: 5, provider: 'inter', ambiente: 'sandbox', client_id: 'cliente-ficticio', ativo: true, ...cifrados });
     decrypt = jest.spyOn(credentialCipher, 'decrypt');
     jest.spyOn(console, 'error').mockImplementation(() => {});
   });

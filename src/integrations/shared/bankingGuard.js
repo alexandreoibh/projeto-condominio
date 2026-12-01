@@ -50,6 +50,24 @@ function exigirIntegracaoAtiva(credencial) {
   }
 }
 
+// B2.2: credenciais completas — MESMA regra do CHECK
+// ck_fin_integracao_ativa_credenciais (migration 20261202000001). Integração
+// revogada (credenciais eliminadas) ou incompleta nunca opera; nada é decifrado.
+function _presente(v) {
+  return v !== null && v !== undefined && String(v) !== '';
+}
+
+function credenciaisCompletas(linha) {
+  if (!linha || typeof linha !== 'object') return false;
+  if (!_presente(linha.client_id) || !_presente(linha.client_secret_cifrado)) return false;
+  if (linha.provider === 'itau') return true; // certificado opcional no Itaú
+  return _presente(linha.certificado_cifrado) && _presente(linha.chave_privada_cifrada);
+}
+
+function exigirCredenciaisCompletas(linha) {
+  if (!credenciaisCompletas(linha)) throw new BankingIntegrationInactiveError();
+}
+
 function ehErroBancarioDeBloqueio(err) {
   return err instanceof BankingDisabledError || err instanceof BankingIntegrationInactiveError;
 }
@@ -78,6 +96,8 @@ module.exports = {
   habilitado,
   exigirHabilitado,
   exigirIntegracaoAtiva,
+  credenciaisCompletas,
+  exigirCredenciaisCompletas,
   ehErroBancarioDeBloqueio,
   responderErroBancario,
   bloquearSeDesabilitado

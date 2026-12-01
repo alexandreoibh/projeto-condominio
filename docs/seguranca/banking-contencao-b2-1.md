@@ -348,3 +348,118 @@ Com `BANKING_INTEGRATIONS_ENABLED` ausente ou diferente de `"true"` e sem integr
 - Frontend antigo ou em cache que ignore o campo continua exibindo o botão (o backend recusa com 503).
 - O campo reflete o ambiente da instância que responde. Deployments antigos da Vercel ainda não auditados (P1) não têm o campo, e o frontend deve tratar a ausência como `false`.
 - A tela de preferência de boleto do morador (`/usuarios/me/baixar-boleto`) não foi alterada (fora do escopo).
+
+# B2.2 — Eliminação das credenciais na desativação
+
+## Inventário dos dados sensíveis
+A fonte única de credenciais por condomínio é `"condominio-bh".tb_fin_integracao_bancaria`, igual para Inter, Itaú e Bradesco.
+
+| Coluna | Conteúdo | Na revogação |
+|---|---|---|
+| `client_id` | identificador OAuth (texto claro) | NULL |
+| `client_secret_cifrado` | segredo OAuth (AES, `INTEGRATION_ENCRYPTION_KEY`) | NULL |
+| `certificado_cifrado` | certificado mTLS (obrigatório no Inter e no Bradesco, opcional no Itaú) | NULL |
+| `chave_privada_cifrada` | chave privada mTLS | NULL |
+| `access_token_cifrado`, `access_token_expira_em` | token OAuth persistido | NULL |
+| `ultimo_erro` | texto local sanitizado | NULL |
+| `status_conexao` | estado | `revogada` |
+| `credenciais_eliminadas_em` | data e hora da última eliminação | `NOW()` |
+
+**Preservados:**
+- na mesma linha: `id`, `id_condominio`, `provider`, `ambiente`, `conta_corrente`, `agencia`, `chave_pix` (identificadores de conciliação, não de autenticação), `multa_percentual`, `juros_mora_percentual_mes`, `id_usuario_cadastro`, `created_at`;
+- as tabelas inteiras `tb_fin_cobranca_bancaria`, `tb_fin_receitas`, `tb_webhook_bancario_log` e `tb_auditoria_seguranca`.
+
+**Outros locais:**
+- **Cache L1 em memória** (`cacheLocal` nos três AuthClients): guarda o token em claro, por instância. É invalidado na instância que revoga; as demais releem a linha a cada operação e descartam o cache.
+- **Agente HTTPS** (`transporteBancario.criarAgente`): criado a cada chamada, sem cache.
+- **Uploads:** multer `memoryStorage`, sem disco nem Blob.
+- **Variáveis de ambiente:** são globais, não por integração. `INTEGRATION_ENCRYPTION_KEY` é a chave de cifra (fica para a B3).
+- **Logs e auditoria:** sanitizados (`logSeguro`, `CHAVES_PROIBIDAS`).
+
+## Revogação (`DELETE /integracao-bancaria/:id`)
+A rota não mudou: `auth`, depois Admin ou Síndico, depois `senha_atual`, com o limite de tentativas da B2.1.2. Continua **sem** o interruptor global, ou seja, é uma operação local.
+
+O helper `src/integrations/shared/revogacaoCredenciais.js` executa `revogarIntegracao`, numa transação única:
+1. `SET LOCAL lock_timeout = '5000ms'`.
+2. `SELECT ... FOR UPDATE` filtrando por `id` e `id_condominio`. Se não houver linha (inclusive quando é de outro condomínio): 404.
+3. Se a linha já está inativa e sem credenciais: commit sem UPDATE, efeito `ja_revogada` (idempotente).
+4. Senão, um único UPDATE zera as credenciais, grava `ativo = false` e `status_conexao = 'revogada'`, depois commit.
+5. Em qualquer saída: `invalidarCachesLocais(id)`.
+6. Depois do commit, a auditoria `integracao_desativada` grava `{ provider, credenciais_eliminadas: true, efeito }`, sem nenhum valor sensível.
+
+Erros:
+- 55P03 (lock): 409 `BANKING_OPERACAO_EM_ANDAMENTO`;
+- 23502 ou 42703 (schema sem a migration): 503 `BANKING_REVOCATION_UNAVAILABLE`;
+- qualquer outro: 500 `BANKING_INTERNAL_ERROR`.
+
+Todos fazem rollback e não deixam nada parcial.
+
+## Integração sem credenciais completas nunca opera
+- `bankingGuard.credenciaisCompletas` / `exigirCredenciaisCompletas` aplicam a mesma regra do CHECK: `client_id` e segredo sempre; certificado e chave, exceto no Itaú. Se faltar algo, a resposta é 409 `BANKING_INTEGRATION_INACTIVE`, sem decifrar nada.
+- Pontos onde a regra é aplicada:
+  - barreira do registry, em todos os métodos que recebem credencial;
+  - `testarIntegracao`;
+  - **linha relida** em `obterAccessToken`, que agora decifra a partir dessa linha e nunca do objeto recebido. Credenciais antigas em memória não são reutilizadas.
+- A persistência do token renovado é `UPDATE ... WHERE id AND ativo = true AND client_secret_cifrado IS NOT NULL RETURNING id`. Com 0 linhas (revogada durante o OAuth), o token é descartado e a resposta é 409.
+- O UPDATE de status do `testar` exige `ativo = true`, para não sobrescrever `revogada`.
+- No banco, `ck_fin_integracao_ativa_credenciais` (NOT VALID) impede qualquer `ativo = true` sem credenciais.
+- A reconexão só acontece pelos fluxos de conectar, que exigem segredo e arquivos novos.
+
+**Status `revogada`:**
+- não há model nem CHECK para `status_conexao` (`VARCHAR(20)`);
+- `financeiroController` filtra `'ativo'`;
+- a listagem e as situações usam `ativo`;
+- o proxy PHP (`banking-proxy.php:504`) transforma status fora de `{ativo, erro, pendente}` em `null`;
+- linhas revogadas têm `ativo = false` e nunca aparecem na listagem.
+
+Conclusão: compatível.
+
+## Migration e transição
+- `src/database/migrations/20261202000001-b2-2-eliminacao-credenciais.js` executa o bloco UP de `src/database/sql/20261202000001-b2-2-eliminacao-credenciais.sql`, o mesmo arquivo que vai para o DBeaver. Faz três coisas:
+  - DROP NOT NULL em `client_id` e `client_secret_cifrado`;
+  - ADD COLUMN `credenciais_eliminadas_em TIMESTAMPTZ`;
+  - CHECK NOT VALID.
+
+  São só alterações de catálogo, sem reescrita da tabela, e com `lock_timeout` de 5 s.
+- **Ordem:** migration primeiro, código depois.
+  - Código em produção (95e7c7f) com o schema novo: compatível. Testado: a desativação antiga só grava `ativo = false`; a conexão antiga grava tudo.
+  - Código B2.2 com o schema antigo: a desativação dá 503 e nada é alterado (fail closed).
+- **`VALIDATE CONSTRAINT`:** passo separado e opcional, depois de conferir que nenhuma linha ativa está incompleta (seção 1 do SQL).
+- **`down`:** remove o CHECK e a coluna. O NOT NULL só volta se não houver NULL. **Credenciais eliminadas não são recuperadas pelo rollback.**
+
+## Credenciais residuais (integrações desativadas antes da B2.2)
+- Script `scripts/seguranca/b2-2-credenciais-residuais.js`:
+  - por padrão faz só o inventário (ids e flags, nunca valores);
+  - `--eliminar` exige `CONFIRMAR_ELIMINACAO=ELIMINAR-CREDENCIAIS-RESIDUAIS` e `--alvo-confirmado=<host>`;
+  - usa uma transação por linha (`revogarIntegracao` com `somenteInativa`), e uma integração reconectada no meio do caminho nunca é revogada.
+- SQL equivalente: `src/database/sql/20261202000002-b2-2-credenciais-residuais.sql`.
+- **Não executado em produção.**
+
+## Limitações: remoção lógica, não destruição física
+- **Neon:** a retenção de histórico/PITR e os branches ou snapshots guardam versões anteriores da tabela, com os cifrados.
+- **PostgreSQL:** o UPDATE gera uma nova versão da tupla. A versão antiga continua em disco até o VACUUM e pode estar no WAL retido e em réplicas ou backups lógicos (`pg_dump`) já feitos.
+- **Os cifrados antigos continuam decifráveis com `INTEGRATION_ENCRYPTION_KEY`** enquanto a chave não for trocada (B3). Deployments antigos da Vercel podem ter a chave e o acesso ao banco (P1).
+- **No banco:** a revogação local não invalida as credenciais no próprio banco. O client secret e o certificado precisam ser revogados ou trocados no portal de cada banco.
+
+## Testes da B2.2
+- `tests/bankingRevogacaoCredenciais.test.js` (42 testes):
+  - cada provedor: campos zerados, transação com commit, escopo do condomínio;
+  - histórico intocado e auditoria sem segredos;
+  - idempotência e resíduo legado;
+  - senha e limite: 422, 429, 403 e 401;
+  - outro condomínio e id inválido: 404;
+  - interruptor desligado (5 valores): 200;
+  - 55P03, 23502, 42703, erro genérico e UPDATE sem linha: rollback;
+  - caches: invalidação, token em cache não reutilizado, corrida de renovação nos 3 provedores;
+  - objeto antigo em memória e linha incompleta: 409 sem decifrar, no registry, em testar, saldo e extrato;
+  - reconexão exige credenciais novas.
+- `tests/pg/bankingRevogacaoCredenciais.pg.test.js` (20 testes, PostgreSQL 15 local):
+  - migration: up idempotente, NOT VALID com legado inconsistente, CHECK em INSERT e UPDATE, convivência com o código antigo;
+  - `down` com e sem credenciais eliminadas; SQL do DBeaver igual ao da migration;
+  - revogação real dos 3 provedores com histórico intacto, idempotência e isolamento;
+  - CHECK contra reativação;
+  - rollback por trigger;
+  - lock com 409 e posterior conclusão; 10 revogações simultâneas;
+  - corrida com a renovação de token; objeto antigo em memória;
+  - schema antigo: 503;
+  - script de resíduos: inventário, recusa sem confirmação, eliminação só das inativas e `somenteInativa`.
