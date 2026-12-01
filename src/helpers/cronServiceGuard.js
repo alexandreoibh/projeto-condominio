@@ -25,8 +25,7 @@ const ROTINAS = Object.freeze({
   lembrete_aprovacao: { envVar: 'CRON_SERVICE_KEY_LEMBRETE_APROVACAO' },
   relatorios: { envVar: 'CRON_SERVICE_KEY_RELATORIOS' },
   lembrete_manutencao: { envVar: 'CRON_SERVICE_KEY_LEMBRETE_MANUTENCAO' },
-  // Reservadas (fases futuras, sem rota):
-  // lembrete_reserva:    { envVar: 'CRON_SERVICE_KEY_LEMBRETE_RESERVA' },
+  lembrete_reserva: { envVar: 'CRON_SERVICE_KEY_LEMBRETE_RESERVA' },
 });
 
 const ESCOPO_VALIDO = /^[a-z][a-z0-9_]{1,40}$/;

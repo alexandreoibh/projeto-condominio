@@ -14,7 +14,7 @@ const { QueryTypes } = require('sequelize');
 const postgres = require('../database/postgres');
 const { _internos: { normalizarEmail } } = require('../task/cron/lembreteAprovacaoPendente');
 
-const MODULOS_REVALIDADOS = Object.freeze(new Set(['cron_aprovacao_pendente', 'cron_lembrete_manutencao']));
+const MODULOS_REVALIDADOS = Object.freeze(new Set(['cron_aprovacao_pendente', 'cron_lembrete_manutencao', 'cron_lembrete_reserva']));
 
 function exigeRevalidacao(modulo) {
   return MODULOS_REVALIDADOS.has(modulo);
@@ -40,4 +40,18 @@ async function emailAutorizado(item) {
   return linha ? normalizarEmail(linha.email) : null;
 }
 
-module.exports = { MODULOS_REVALIDADOS, exigeRevalidacao, emailAutorizado };
+/**
+ * Revalidação por módulo: { email } se pode enviar, ou { falha } (código sanitizado).
+ * - aprovação e manutenção: exatamente o critério acima (DESTINATARIO_NAO_AUTORIZADO);
+ * - reserva: reserva, detalhes e papel do destinatário (lembreteReserva.revalidar).
+ */
+async function revalidar(item) {
+  if (item.modulo === 'cron_lembrete_reserva') {
+    // require tardio: evita carregar a rotina de reserva para os demais módulos.
+    return require('../task/cron/lembreteReserva').revalidar(item);
+  }
+  const email = await emailAutorizado(item);
+  return email ? { email } : { falha: 'DESTINATARIO_NAO_AUTORIZADO' };
+}
+
+module.exports = { MODULOS_REVALIDADOS, exigeRevalidacao, emailAutorizado, revalidar };

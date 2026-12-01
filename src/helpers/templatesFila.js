@@ -51,6 +51,12 @@ function linkManutencao() {
   return `https://${_hostBaseConfiavel() || HOST_PADRAO}${CAMINHO_MANUTENCAO}`;
 }
 
+// Link do lembrete de reserva: https://<host confiável>/agenda/calendar-events.
+const CAMINHO_RESERVA = '/agenda/calendar-events';
+function linkReserva() {
+  return `https://${_hostBaseConfiavel() || HOST_PADRAO}${CAMINHO_RESERVA}`;
+}
+
 function _hostsPermitidos() {
   const hosts = new Set([HOST_PADRAO]);
   const host = _hostBaseConfiavel();
@@ -172,6 +178,38 @@ function validarManutencaoLembrete(payload) {
   return ok ? dados : false;
 }
 
+// --------------------------------------------- lembrete de reserva (v1)
+const RESERVA_PAYLOAD_MAX_BYTES = 8 * 1024;
+const CAMPOS_RESERVA = [
+  'versao', 'papel', 'situacao', 'condominio_nome', 'espaco_nome', 'data_reserva', 'periodo',
+  'morador_nome', 'unidade', 'codigo_reserva', 'dias_restantes', 'titulo', 'mensagem', 'link'
+];
+
+function validarReservaLembrete(payload) {
+  let dados = payload;
+  if (typeof dados === 'string') {
+    if (Buffer.byteLength(dados, 'utf8') > RESERVA_PAYLOAD_MAX_BYTES) return false;
+    try { dados = JSON.parse(dados); } catch (_) { return false; }
+  }
+  if (Buffer.byteLength(JSON.stringify(dados ?? null), 'utf8') > RESERVA_PAYLOAD_MAX_BYTES) return false;
+  if (!_somenteCampos(dados, CAMPOS_RESERVA)) return false;
+  const ok = dados.versao === 1
+    && (dados.papel === 'morador' || dados.papel === 'sindico')
+    && (dados.situacao === 'confirmada' || dados.situacao === 'aguardando_aprovacao')
+    && _textoCp(dados.condominio_nome, 200)
+    && _textoCp(dados.espaco_nome, 150)
+    && typeof dados.data_reserva === 'string' && RE_DATA.test(dados.data_reserva)
+    && _textoCp(dados.periodo, 40)
+    && _textoCp(dados.morador_nome, 150)
+    && _textoCp(dados.unidade, 60, { nulo: true })
+    && Number.isSafeInteger(dados.codigo_reserva) && dados.codigo_reserva >= 1 && dados.codigo_reserva <= 2147483647
+    && dados.dias_restantes === 3
+    && _textoCp(dados.titulo, 120)
+    && _textoCp(dados.mensagem, 600)
+    && linkValido(dados.link, CAMINHO_RESERVA);
+  return ok ? dados : false;
+}
+
 // modulo (tb_mensagens_fila.modulo) → template do PHP + validador.
 const TEMPLATES_FILA = Object.freeze({
   cron_aprovacao_pendente: Object.freeze({
@@ -185,6 +223,12 @@ const TEMPLATES_FILA = Object.freeze({
     template: 'manutencao_lembrete',
     validar: validarManutencaoLembrete,
     // Mesmo critério conservador: 500/503 do PHP → indeterminado, sem reenvio.
+    httpIndeterminado: Object.freeze([500, 503])
+  }),
+  // Novo template; o reserva_lembrete legado (outros fluxos) não é tocado.
+  cron_lembrete_reserva: Object.freeze({
+    template: 'reserva_lembrete_cron',
+    validar: validarReservaLembrete,
     httpIndeterminado: Object.freeze([500, 503])
   })
 });
@@ -203,9 +247,12 @@ module.exports = {
   resolverTemplateFila,
   validarAprovacaoPendente,
   validarManutencaoLembrete,
+  validarReservaLembrete,
   textoSeguro,
   linkAprovacao,
   linkManutencao,
+  linkReserva,
+  RESERVA_PAYLOAD_MAX_BYTES,
   linkValido,
   MANUTENCAO_PAYLOAD_MAX_BYTES,
   PAYLOAD_MAX_BYTES,

@@ -4,14 +4,15 @@
 // exclusiva (cronServiceGuard), sem JWT e sem acesso às rotas administrativas.
 // O crontab da VPS só dispara; todo o processamento é no backend.
 //
-// Rotinas reservadas (sem rota até sua implementação):
-//   POST /lembrete-reserva-amanha     (CRON_SERVICE_KEY_LEMBRETE_RESERVA)
+// Rotinas: lembrete-aprovacao-pendente, relatorios-automaticos,
+// lembrete-manutencao-rotina e lembrete-reserva.
 
 const express = require('express');
 const { criarCronServiceGuard } = require('../helpers/cronServiceGuard');
 const lembreteAprovacaoPendente = require('../task/cron/lembreteAprovacaoPendente');
 const relatoriosAutomaticos = require('../task/cron/relatoriosAutomaticos');
 const lembreteManutencaoRotina = require('../task/cron/lembreteManutencaoRotina');
+const lembreteReserva = require('../task/cron/lembreteReserva');
 
 const router = express.Router();
 
@@ -117,6 +118,31 @@ router.post('/lembrete-manutencao-rotina', criarCronServiceGuard('lembrete_manut
     return res.status(500).json({
       message: 'Falha ao processar lembretes de manutenção. Repita a partir do cursor informado (a deduplicação evita duplicidade).',
       rotina: lembreteManutencaoRotina.ROTINA,
+      cursor: corpo.cursor || null
+    });
+  }
+});
+
+// ------------------------------------------------------ lembrete de reserva
+// Corpo opcional: { simular?: boolean, cursor?: "idCondominio:idReserva" }.
+// Sem data, condomínio, destinatário ou force: tudo é decidido no backend.
+router.post('/lembrete-reserva', criarCronServiceGuard('lembrete_reserva'), async (req, res) => {
+  const corpo = req.body === undefined || req.body === null ? {} : req.body;
+  const valido = _chavesSomente(corpo, ['simular', 'cursor'])
+    && (corpo.simular === undefined || typeof corpo.simular === 'boolean')
+    && (corpo.cursor === undefined || (typeof corpo.cursor === 'string' && corpo.cursor.length <= 21
+      && lembreteReserva.lerCursor(corpo.cursor) !== null));
+  if (!valido) {
+    return res.status(400).json({ message: 'Parâmetros inválidos. Aceitos: simular (boolean) e cursor (string "idCondominio:idReserva").' });
+  }
+  try {
+    const resumo = await lembreteReserva.executar({ simular: corpo.simular === true, cursor: corpo.cursor });
+    return res.status(200).json(resumo);
+  } catch (erro) {
+    console.error(`[cron:lembrete_reserva] falha na execução (${erro && erro.name ? erro.name : 'erro'})`);
+    return res.status(500).json({
+      message: 'Falha ao processar lembretes de reserva. Repita a partir do cursor informado (a deduplicação evita duplicidade).',
+      rotina: lembreteReserva.ROTINA,
       cursor: corpo.cursor || null
     });
   }

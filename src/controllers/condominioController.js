@@ -13,7 +13,7 @@ const { whatsappHabilitado, enviarWhatsappFila } = require('../service/whatsappD
 const { despacharTelegram, enviarTelegramFila } = require('../service/telegramDispatchService');
 const { RESULTADO: RESULTADO_ENVIO, sanitizarErro } = require('../service/dispatchResultado');
 const { resolverTemplateFila } = require('../helpers/templatesFila');
-const { exigeRevalidacao: exigeRevalidacaoDestinatarioCron, emailAutorizado: emailDestinatarioCronAutorizado } = require('../helpers/destinatarioCron');
+const { exigeRevalidacao: exigeRevalidacaoDestinatarioCron, revalidar: revalidarDestinatarioCron } = require('../helpers/destinatarioCron');
 const { waitUntil } = require('@vercel/functions');
 const { buildAvatarProxyUrl, buildConsumoImagemProxyUrl, buildDashboardImagemProxyUrl, getBlobReadToken, isAvatarProxyUrl, resolveBlobUrl, contentTypeImagemSegura, caminhoImagemValidoParaGravar } = require('../helpers/avatarProxy');
 const { normalizarCpf, cpfValido } = require('../helpers/cpf');
@@ -14708,14 +14708,15 @@ class CondominioController {
       return { falha: 'DESTINATARIO_NAO_ENCONTRADO_NO_CONDOMINIO' };
     }
 
-    // Lembretes dos crons (aprovação/manutenção): revalida no envio os mesmos
-    // critérios da seleção (ativo, perfil 3/4, condomínio ativo, e-mail
-    // válido). Perdeu a autorização → falha definitiva, sem envio. Demais
-    // módulos: inalterados.
+    // Lembretes dos crons (aprovação/manutenção/reserva): revalida no envio os
+    // mesmos critérios da seleção (destinatário, condomínio, e na reserva
+    // também a própria reserva e seus detalhes). Falhou → falha definitiva,
+    // sem envio. Demais módulos: inalterados.
     let emailCron;
     if (exigeRevalidacaoDestinatarioCron(item.modulo)) {
-      emailCron = await emailDestinatarioCronAutorizado(item);
-      if (!emailCron) return { falha: 'DESTINATARIO_NAO_AUTORIZADO' };
+      const revalidacao = await revalidarDestinatarioCron(item);
+      if (revalidacao.falha) return { falha: revalidacao.falha };
+      emailCron = revalidacao.email;
     }
 
     if (item.tipo === 'whatsapp') {

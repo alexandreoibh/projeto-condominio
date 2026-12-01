@@ -628,3 +628,114 @@ describe('crons de lembrete: revalidação do destinatário no envio', () => {
     expect(callsMatching(/JOIN "condominio-bh"\."tb-condominios" c\s+ON c\.id = tu\.id_condominio/)).toHaveLength(0);
   });
 });
+
+// ------------------------------------------- revalidação: lembrete de reserva
+describe('cron_lembrete_reserva: revalidação da reserva e do destinatário no envio', () => {
+  const { montarMensagem } = require('../src/task/cron/lembreteReserva')._internos;
+  const BASE = {
+    condominios: { 1: { nome: 'Ed. Alfa', ativo: true, escrita_bloco: 'Bloco' } },
+    espacos: { 5: { id_condominio: 1, nome: 'Salão' } },
+    reservas: { 77: { id_condominio: 1, id_espaco: 5, id_usuario: 30, status: 3, data: '2026-12-04', periodo_manha: true, periodo_tarde: false, periodo_noite: false, modo_sala: null } }
+  };
+  const morador = (extra = {}) => ({ id: 30, id_condominio: 1, nome: 'Maria', sobrenome: 'Souza', bloco: 'A', apartamento: '101', email: 'Maria@Alfa.Local', tipo_perfil_id: 1, status: 'ativo', ...extra });
+  const sindico = (extra = {}) => ({ id: 31, id_condominio: 1, nome: 'Sind', email: 'sind@alfa.local', tipo_perfil_id: 3, status: 'ativo', ...extra });
+  const clone = (o) => JSON.parse(JSON.stringify(o));
+  // Mesma linha que a SQL de reservaConsultas devolveria (ou null).
+  const linhaDe = (mundo, idReserva, idCondominio) => {
+    const r = mundo.reservas[idReserva];
+    if (!r || r.id_condominio !== idCondominio || ![1, 2, 3].includes(r.status)) return null;
+    const c = mundo.condominios[r.id_condominio];
+    const e = mundo.espacos[r.id_espaco];
+    const u = mundo.usuarios.find((x) => x.id === r.id_usuario && x.id_condominio === r.id_condominio && ['ativo', 'Ativo'].includes(x.status));
+    if (!c || !c.ativo || !e || e.id_condominio !== r.id_condominio || !u) return null;
+    const [a, m, d] = r.data.split('-');
+    return { id_reserva: idReserva, id_condominio: r.id_condominio, id_usuario: r.id_usuario, status: r.status, periodo_manha: r.periodo_manha,
+      periodo_tarde: r.periodo_tarde, periodo_noite: r.periodo_noite, modo_sala: r.modo_sala, data_reserva_iso: r.data, data_reserva: `${d}/${m}/${a}`,
+      condominio_nome: c.nome, escrita_bloco: c.escrita_bloco, espaco_nome: e.nome, morador_nome: u.nome, morador_sobrenome: u.sobrenome,
+      morador_bloco: u.bloco, morador_apartamento: u.apartamento, morador_email: u.email };
+  };
+  // Enfileira com o estado ORIGINAL; depois aplica `mudar` e processa a fila.
+  function cenario(papel, mudar = () => {}, { falhar = false } = {}) {
+    const mundo = { ...clone(BASE), usuarios: [morador(), sindico()] };
+    const destino = papel === 'morador' ? 30 : 31;
+    const { payload, assunto } = montarMensagem(linhaDe(mundo, 77, 1), papel);
+    mudar(mundo);
+    const resultado = instalarFila({
+      itens: [{ id: 1, tipo: 'email', id_condominio: 1, id_usuario_destino: destino, modulo: 'cron_lembrete_reserva', assunto, mensagem_bruta: 'x', payload }],
+      usuarios: mundo.usuarios
+    });
+    on(/AND ea\.id = :id_reserva/, (r) => {
+      if (falhar) throw new Error('conexão perdida com o banco');
+      const l = linhaDe(mundo, r.id_reserva, r.id_condominio);
+      return l ? [l] : [];
+    });
+    on(/WHERE tu\.id = :id\s+AND tu\.id_condominio = :id_condominio\s+AND COALESCE\(tu\.tipo_perfil_id/, (r) => mundo.usuarios.filter((u) => u.id === r.id
+      && u.id_condominio === r.id_condominio && mundo.condominios[u.id_condominio] && ['3', '4'].includes(String(u.tipo_perfil_id))
+      && ['ativo', 'Ativo'].includes(u.status) && u.email));
+    return { ...resultado, payload };
+  }
+
+  test.each(['morador', 'sindico'])('%s autorizado → envia ao e-mail atual normalizado com os dados enfileirados', async (papel) => {
+    const { fila, payload } = cenario(papel);
+    await processar();
+    expect(fila[0].status).toBe(2);
+    expect(emailService.enviarEmailFila.mock.calls[0][0]).toMatchObject({
+      template: 'reserva_lembrete_cron', emails: [papel === 'morador' ? 'maria@alfa.local' : 'sind@alfa.local'], dados: payload
+    });
+  });
+
+  test.each([
+    ['morador', 'reserva cancelada', (m) => { m.reservas[77].status = 5; }, 'RESERVA_NAO_ELEGIVEL'],
+    ['sindico', 'reserva reprovada', (m) => { m.reservas[77].status = 4; }, 'RESERVA_NAO_ELEGIVEL'],
+    ['morador', 'reserva excluída', (m) => { delete m.reservas[77]; }, 'RESERVA_NAO_ELEGIVEL'],
+    ['morador', 'reserva reagendada', (m) => { m.reservas[77].data = '2026-12-05'; }, 'RESERVA_ALTERADA'],
+    ['sindico', 'período alterado', (m) => { m.reservas[77].periodo_noite = true; }, 'RESERVA_ALTERADA'],
+    ['morador', 'espaço renomeado', (m) => { m.espacos[5].nome = 'Churrasqueira'; }, 'RESERVA_ALTERADA'],
+    ['morador', 'situação mudou depois do enfileiramento', (m) => { m.reservas[77].status = 1; }, 'RESERVA_ALTERADA'],
+    ['sindico', 'condomínio desativado', (m) => { m.condominios[1].ativo = false; }, 'RESERVA_NAO_ELEGIVEL'],
+    ['morador', 'responsável trocado', (m) => { m.usuarios.push(morador({ id: 32, email: 'outro@alfa.local' })); m.reservas[77].id_usuario = 32; }, 'DESTINATARIO_NAO_AUTORIZADO'],
+    ['morador', 'morador desativado', (m) => { m.usuarios[0].status = 'inativo'; }, 'RESERVA_NAO_ELEGIVEL'],
+    ['morador', 'morador sem e-mail válido', (m) => { m.usuarios[0].email = 'nao-e-email'; }, 'RESERVA_NAO_ELEGIVEL'],
+    ['sindico', 'síndico rebaixado', (m) => { m.usuarios[1].tipo_perfil_id = 1; }, 'DESTINATARIO_NAO_AUTORIZADO'],
+    ['sindico', 'síndico desativado', (m) => { m.usuarios[1].status = 'inativo'; }, 'DESTINATARIO_NAO_AUTORIZADO'],
+    ['sindico', 'síndico mudou de condomínio', (m) => { m.usuarios[1].id_condominio = 2; }, 'DESTINATARIO_NAO_ENCONTRADO_NO_CONDOMINIO']
+  ])('%s: %s → 3 (%s), sem envio e sem reenvio', async (papel, _nome, mudar, codigo) => {
+    const log = jest.spyOn(console, 'error').mockImplementation(() => {});
+    const { fila } = cenario(papel, mudar);
+    await processar();
+    await processar();
+    log.mockRestore();
+    expect(emailService.enviarEmailFila).not.toHaveBeenCalled();
+    expect(fila[0]).toMatchObject({ status: 3, falha: codigo });
+    expect(log.mock.calls.flat().join(' ')).not.toMatch(/@/);
+  });
+
+  test.each(['morador', 'sindico'])('%s alterou o e-mail → envia ao endereço NOVO', async (papel) => {
+    const { fila } = cenario(papel, (m) => { m.usuarios[papel === 'morador' ? 0 : 1].email = ' Novo@Alfa.Local '; });
+    await processar();
+    expect(fila[0].status).toBe(2);
+    expect(emailService.enviarEmailFila.mock.calls[0][0].emails).toEqual(['novo@alfa.local']);
+  });
+
+  test('erro de banco na revalidação → 3 (ERRO_PREPARACAO), sem envio', async () => {
+    const log = jest.spyOn(console, 'error').mockImplementation(() => {});
+    const { fila } = cenario('morador', () => {}, { falhar: true });
+    await processar();
+    log.mockRestore();
+    expect(emailService.enviarEmailFila).not.toHaveBeenCalled();
+    expect(fila[0].status).toBe(3);
+    expect(fila[0].falha).toMatch(/^ERRO_PREPARACAO/);
+  });
+
+  test('payload adulterado → 3 (PAYLOAD_INVALIDO) antes de consultar a reserva', async () => {
+    const mundo = { ...clone(BASE), usuarios: [morador()] };
+    const { payload } = montarMensagem(linhaDe(mundo, 77, 1), 'morador');
+    const { fila } = instalarFila({
+      itens: [{ id: 1, tipo: 'email', id_condominio: 1, id_usuario_destino: 30, modulo: 'cron_lembrete_reserva', payload: { ...payload, observacao: 'x' }, mensagem_bruta: 'x' }],
+      usuarios: mundo.usuarios
+    });
+    await processar();
+    expect(fila[0]).toMatchObject({ status: 3, falha: 'PAYLOAD_INVALIDO' });
+    expect(callsMatching(/AND ea\.id = :id_reserva/)).toHaveLength(0);
+  });
+});

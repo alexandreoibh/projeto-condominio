@@ -51,7 +51,7 @@ src/
 │   ├── pushNotificationService.js   # Expo push notifications
 │   └── emailDispatchService.js      # Envio de e-mails via serviço externo (com retry 3×, sem retry em 4xx)
 └── task/
-    ├── lembreteReserva.js      # Cron diário — envia e-mail de lembrete para reservas do dia seguinte
+    ├── cron/lembreteReserva.js # Lembrete de reservas (D+3) via POST /api/cron/lembrete-reserva (VPS); sem node-cron
     └── acoes_tela.js           # Tarefas/ações de tela
 ```
 
