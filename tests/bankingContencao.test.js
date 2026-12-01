@@ -146,7 +146,9 @@ describe('interruptor ligado + integração inativa: nunca usada', () => {
 
   test('PDF e cancelamento com integração ativo=false → 409 BANKING_INTEGRATION_INACTIVE, sem decifrar', async () => {
     on(/SELECT cb\.id_externo, ib\.\*/, () => [{ ...linhaIntegracao({ ativo: false }), id_externo: 'abc' }]);
-    on(/SELECT cb\.id AS id_cobranca, cb\.situacao/, () => [{ ...linhaIntegracao({ ativo: false }), id_cobranca: 9, situacao: 'emitida', id_externo: 'abc', cb_provider: 'inter' }]);
+    // B2.1.2: o cancelamento confere a receita no condomínio e seleciona só a cobrança "emitida".
+    on(/SELECT id FROM "condominio-bh"\.tb_fin_receitas WHERE id = :idReceita AND id_condominio = :idCondominio/, () => [{ id: 3 }]);
+    on(/SELECT cb\.id AS id_cobranca, cb\.situacao/, () => [{ ...linhaIntegracao({ ativo: false }), ib_id: 5, id_cobranca: 9, situacao: 'emitida', id_externo: 'abc', cb_provider: 'inter' }]);
     for (const r of ROTAS.filter(([n]) => /PDF|cancelar/.test(n))) {
       const res = await r[1]();
       expect(res.status).toBe(409);
@@ -182,7 +184,7 @@ describe('caminhos sem HTTP', () => {
     // B2.1.1: a situação é lida só pela coluna ativo (integração ativa → bloqueada).
     on(/SELECT ativo FROM "condominio-bh"\.tb_fin_integracao_bancaria/, () => [{ ativo: true }]);
     const r = await new FinanceiroController()._emitirBoletoBancarioParaReceita({ idCondominio: 1, idReceita: 3, idUsuarioSolicitante: 20 });
-    expect(r).toEqual({ ok: false, status: 503, message: 'Integração bancária temporariamente indisponível.' });
+    expect(r).toEqual({ ok: false, status: 503, message: 'Integração bancária temporariamente indisponível.', codigo: 'BANKING_DISABLED' });
     const falha = callsMatching(/INSERT INTO "condominio-bh"\.tb_fin_cobranca_bancaria/);
     expect(falha).toHaveLength(1);
     expect(falha[0].sql).toMatch(/'erro'/);

@@ -15,7 +15,8 @@ const credentialCipher = require('../shared/credentialCipher');
  *
  * @param {object} credencial Linha de tb_fin_integracao_bancaria (campos *_cifrado ainda cifrados).
  * @param {string} [dataSaldo] Data no formato YYYY-MM-DD; se omitida, o Inter usa a data corrente.
- * @returns {Promise<{disponivel: number, atualizadoEm: string}>}
+ * @returns {Promise<{bruto: object, segredos: string[]}>} Resposta BRUTA (só para
+ *   normalizacaoBancaria.normalizarSaldo) e o token usado (barreira de segredos).
  */
 async function consultarSaldo(credencial, dataSaldo) {
   const accessToken = await obterAccessToken(credencial);
@@ -32,10 +33,7 @@ async function consultarSaldo(credencial, dataSaldo) {
     query: dataSaldo ? { dataSaldo } : undefined,
   });
 
-  return {
-    disponivel: resposta.disponivel,
-    atualizadoEm: new Date().toISOString(),
-  };
+  return { bruto: resposta, segredos: [accessToken] };
 }
 
 /**
@@ -45,8 +43,8 @@ async function consultarSaldo(credencial, dataSaldo) {
  * @param {object} credencial
  * @param {string} dataInicio Formato YYYY-MM-DD.
  * @param {string} dataFim Formato YYYY-MM-DD.
- * @returns {Promise<object[]>} Lista de transações no shape bruto do Inter
- *   (dataLancamento, tipoLancamento, tipoOperacao, valor, titulo, descricao).
+ * @returns {Promise<{bruto: object, segredos: string[]}>} Resposta BRUTA ({ transacoes: [...] }),
+ *   normalizada só em normalizacaoBancaria.normalizarExtrato (B2.1.2).
  */
 async function consultarExtrato(credencial, dataInicio, dataFim) {
   const accessToken = await obterAccessToken(credencial);
@@ -63,7 +61,7 @@ async function consultarExtrato(credencial, dataInicio, dataFim) {
     query: { dataInicio, dataFim },
   });
 
-  return resposta.transacoes || [];
+  return { bruto: resposta, segredos: [accessToken] };
 }
 
 module.exports = { consultarSaldo, consultarExtrato };

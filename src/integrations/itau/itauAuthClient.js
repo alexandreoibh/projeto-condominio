@@ -4,7 +4,7 @@ const { QueryTypes } = require('sequelize');
 const postgres = require('../../database/postgres');
 const credentialCipher = require('../shared/credentialCipher');
 const bankingGuard = require('../shared/bankingGuard');
-const { mensagemSegura } = require('../shared/erroBancario');
+const { mensagemSegura, codigoErroBancario } = require('../shared/erroBancario');
 const { requisitarToken } = require('./itauHttpClient');
 
 // Cache L1 por processo — mesmo padrão de interAuthClient.js: evita
@@ -108,7 +108,7 @@ async function testarConexao({ ambiente, clientId, clientSecret, certificadoBase
     await requisitarToken({ ambiente, clientId, clientSecret, certificadoBase64, chavePrivadaBase64 });
     return { ok: true };
   } catch (err) {
-    return { ok: false, erro: mensagemSegura(err) }; // B2.1.1: sem detalhes internos
+    return { ok: false, erro: mensagemSegura(err), codigo: codigoErroBancario(err) }; // B2.1.2: mensagem local + código estável
   }
 }
 

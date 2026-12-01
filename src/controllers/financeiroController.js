@@ -13,9 +13,44 @@ const { waitUntil } = require('@vercel/functions');
 const bankingProviderRegistry = require('../integrations/bankingProviderRegistry');
 const bankingGuard = require('../integrations/shared/bankingGuard');
 const { situacaoBancaria } = require('../integrations/shared/situacaoBancaria');
-const { mensagemSegura: mensagemBancariaSegura, logSeguro: logBancarioSeguro } = require('../integrations/shared/erroBancario');
+const {
+  mensagemSegura: mensagemBancariaSegura,
+  codigoErroBancario,
+  logSeguro: logBancarioSeguro,
+  MENSAGENS_LOCAIS: MENSAGENS_BANCARIAS_LOCAIS,
+} = require('../integrations/shared/erroBancario');
+const BankingHttpError = require('../integrations/shared/bankingHttpError');
 
 const PERFIS_GESTAO = new Set(['Admin', 'Sindico', 'Sub-Sindico']);
+
+// B2.1.2: mensagens da emissão de boleto (texto INALTERADO — o frontend F2.1.1
+// compara por igualdade) com código estável. Também é a allowlist do que pode
+// ser exibido em erro_emissao_boleto.mensagem (registros gravados).
+const MSG_FALHA_EMISSAO = 'Falha ao emitir boleto bancário.';
+const MSG_EMISSAO_GENERICA = 'Não foi possível emitir o boleto bancário.';
+const EMISSAO = Object.freeze({
+  RECEITA_NAO_ENCONTRADA: { status: 404, codigo: 'BOLETO_RECEITA_NAO_ENCONTRADA', message: 'Receita não encontrada.' },
+  NAO_EM_ABERTO: { status: 422, codigo: 'BOLETO_RECEITA_NAO_EM_ABERTO', message: 'Só é possível emitir boleto para receitas em aberto.' },
+  UNIDADE_SEM_CPF: { status: 422, codigo: 'BOLETO_UNIDADE_SEM_CPF', message: 'Nenhum morador ativo da unidade com CPF cadastrado — obrigatório para emissão de boleto.' },
+  MORADOR_SEM_CPF: { status: 422, codigo: 'BOLETO_MORADOR_SEM_CPF', message: 'O morador vinculado a esta receita não possui CPF cadastrado — obrigatório para emissão de boleto.' },
+  SEM_ENDERECO: { status: 422, codigo: 'BOLETO_CONDOMINIO_SEM_ENDERECO', message: 'O condomínio não possui endereço completo cadastrado — obrigatório para emissão de boleto.' },
+  SEM_INTEGRACAO: { status: 422, codigo: 'BOLETO_SEM_INTEGRACAO', message: 'Nenhuma integração bancária ativa para este condomínio.' },
+  INTEGRACAO_INATIVA: { status: 422, codigo: 'BOLETO_INTEGRACAO_INATIVA', message: 'Integração bancária inativa.' },
+  BLOQUEADA: { status: 503, codigo: bankingGuard.CODIGO_DESABILITADO, message: 'Integração bancária temporariamente indisponível.' },
+  SEM_MULTA_JUROS: { status: 422, codigo: 'BOLETO_MULTA_JUROS_NAO_CONFIGURADOS', message: 'Configure multa e juros na integração bancária antes de emitir boletos.' },
+});
+const CODIGO_VENCIMENTO_PASSADO = 'BOLETO_VENCIMENTO_PASSADO';
+const REGEX_MSG_VENCIMENTO = /^Data de vencimento \(\d{4}-\d{2}-\d{2}\) está no passado — o banco não aceita emitir boleto com vencimento retroativo\.$/;
+const MENSAGENS_EMISSAO_EXIBIVEIS = new Set([
+  ...Object.values(EMISSAO).map((e) => e.message), MSG_FALHA_EMISSAO, ...MENSAGENS_BANCARIAS_LOCAIS,
+]);
+
+/** Mensagem gravada de falha de emissão → exibível só se for local conhecida. */
+function mensagemEmissaoExibivel(mensagem) {
+  if (mensagem === null || mensagem === undefined) return null;
+  if (MENSAGENS_EMISSAO_EXIBIVEIS.has(mensagem) || REGEX_MSG_VENCIMENTO.test(mensagem)) return mensagem;
+  return MSG_EMISSAO_GENERICA;
+}
 
 class FinanceiroController {
   _toInt(value, fallback) {
@@ -301,7 +336,8 @@ class FinanceiroController {
           erro_emissao_boleto: {
             id_tentativa: receita.erro_emissao_boleto.id_tentativa,
             tentativa_em: receita.erro_emissao_boleto.tentativa_em,
-            mensagem,
+            // B2.1.2: allowlist de mensagens locais (registros antigos → genérica).
+            mensagem: mensagemEmissaoExibivel(mensagem),
           },
         };
       });
@@ -693,7 +729,7 @@ class FinanceiroController {
    *
    * @returns {Promise<{ok: false, status: number, message: string}>}
    */
-  async _registrarFalhaEmissaoBoleto({ idCondominio, idReceita, idIntegracao, provider, valor, dataVencimento, payloadEmissao, status, message }) {
+  async _registrarFalhaEmissaoBoleto({ idCondominio, idReceita, idIntegracao, provider, valor, dataVencimento, payloadEmissao, status, message, codigo }) {
     try {
       await postgres.query(
         `INSERT INTO "condominio-bh".tb_fin_cobranca_bancaria
@@ -717,9 +753,9 @@ class FinanceiroController {
         }
       );
     } catch (logError) {
-      console.error(`[_registrarFalhaEmissaoBoleto] Falha ao registrar erro de emissão para receita id=${idReceita}:`, logError.message);
+      logBancarioSeguro('registrar-falha-emissao', logError, { id_receita: idReceita });
     }
-    return { ok: false, status, message };
+    return { ok: false, status, message, codigo };
   }
 
   /**
@@ -837,25 +873,22 @@ class FinanceiroController {
       { replacements: { idReceita, idCondominio }, type: QueryTypes.SELECT }
     );
 
-    if (!receita) return { ok: false, status: 404, message: 'Receita não encontrada.' };
+    if (!receita) return { ok: false, ...EMISSAO.RECEITA_NAO_ENCONTRADA };
     if (receita.situacao !== 'em_aberto') {
-      return { ok: false, status: 422, message: 'Só é possível emitir boleto para receitas em aberto.' };
+      return { ok: false, ...EMISSAO.NAO_EM_ABERTO };
     }
     const pagador = await this._resolverPagadorBoleto(receita);
     if (!pagador) {
       return await this._registrarFalhaEmissaoBoleto({
         idCondominio, idReceita, valor: Number(receita.valor || 0) + Number(receita.valor_fundo_reserva || 0),
-        dataVencimento: receita.data_vencimento, status: 422,
-        message: receita.id_unidade
-          ? 'Nenhum morador ativo da unidade com CPF cadastrado — obrigatório para emissão de boleto.'
-          : 'O morador vinculado a esta receita não possui CPF cadastrado — obrigatório para emissão de boleto.',
+        dataVencimento: receita.data_vencimento,
+        ...(receita.id_unidade ? EMISSAO.UNIDADE_SEM_CPF : EMISSAO.MORADOR_SEM_CPF),
       });
     }
     if (!receita.condominio_logradouro || !receita.condominio_cep || !receita.condominio_cidade || !receita.condominio_uf) {
       return await this._registrarFalhaEmissaoBoleto({
         idCondominio, idReceita, valor: Number(receita.valor || 0) + Number(receita.valor_fundo_reserva || 0),
-        dataVencimento: receita.data_vencimento, status: 422,
-        message: 'O condomínio não possui endereço completo cadastrado — obrigatório para emissão de boleto.',
+        dataVencimento: receita.data_vencimento, ...EMISSAO.SEM_ENDERECO,
       });
     }
     // O Inter recusa dataVencimento no passado ("O valor deve ser igual ou
@@ -867,7 +900,7 @@ class FinanceiroController {
     if (vencimentoISO < hojeISO) {
       return await this._registrarFalhaEmissaoBoleto({
         idCondominio, idReceita, valor: Number(receita.valor || 0) + Number(receita.valor_fundo_reserva || 0),
-        dataVencimento: receita.data_vencimento, status: 422,
+        dataVencimento: receita.data_vencimento, status: 422, codigo: CODIGO_VENCIMENTO_PASSADO,
         message: `Data de vencimento (${vencimentoISO}) está no passado — o banco não aceita emitir boleto com vencimento retroativo.`,
       });
     }
@@ -877,14 +910,14 @@ class FinanceiroController {
     // Em todos os casos a falha é registrada localmente, sem chamar o banco.
     const situacaoBanco = await situacaoBancaria(idCondominio);
     if (situacaoBanco !== 'operacional') {
-      const [statusFalha, mensagemFalha] = {
-        sem_integracao: [422, 'Nenhuma integração bancária ativa para este condomínio.'],
-        inativa: [422, 'Integração bancária inativa.'],
-        bloqueada: [503, 'Integração bancária temporariamente indisponível.'],
+      const falha = {
+        sem_integracao: EMISSAO.SEM_INTEGRACAO,
+        inativa: EMISSAO.INTEGRACAO_INATIVA,
+        bloqueada: EMISSAO.BLOQUEADA,
       }[situacaoBanco];
       return await this._registrarFalhaEmissaoBoleto({
         idCondominio, idReceita, valor: Number(receita.valor || 0) + Number(receita.valor_fundo_reserva || 0),
-        dataVencimento: receita.data_vencimento, status: statusFalha, message: mensagemFalha,
+        dataVencimento: receita.data_vencimento, ...falha,
       });
     }
 
@@ -898,8 +931,7 @@ class FinanceiroController {
     if (!credencial) {
       return await this._registrarFalhaEmissaoBoleto({
         idCondominio, idReceita, valor: Number(receita.valor || 0) + Number(receita.valor_fundo_reserva || 0),
-        dataVencimento: receita.data_vencimento, status: 422,
-        message: 'Nenhuma integração bancária ativa para este condomínio.',
+        dataVencimento: receita.data_vencimento, ...EMISSAO.SEM_INTEGRACAO,
       });
     }
 
@@ -912,8 +944,7 @@ class FinanceiroController {
       return await this._registrarFalhaEmissaoBoleto({
         idCondominio, idReceita, idIntegracao: credencial.id, provider: credencial.provider,
         valor: Number(receita.valor || 0) + Number(receita.valor_fundo_reserva || 0),
-        dataVencimento: receita.data_vencimento, status: 422,
-        message: 'Configure multa e juros na integração bancária antes de emitir boletos.',
+        dataVencimento: receita.data_vencimento, ...EMISSAO.SEM_MULTA_JUROS,
       });
     }
 
@@ -960,15 +991,18 @@ class FinanceiroController {
     try {
       const resultadoEmissao = await Promise.race([
         provider.emitirCobranca(credencial, dadosCobranca),
-        new Promise((_, reject) => setTimeout(() => reject(new Error('Timeout ao emitir boleto (banco não respondeu em tempo hábil).')), TIMEOUT_MS)),
+        new Promise((_, reject) => setTimeout(() => reject(Object.assign(
+          new BankingHttpError('Falha de comunicação com o banco.', { retryable: true }), { natureza: 'timeout' }
+        )), TIMEOUT_MS)),
       ]);
       idExterno = resultadoEmissao.idExterno;
     } catch (error) {
+      // B2.1.2: mensagem fixa (sem sufixo com texto do erro) + código estável.
       return await this._registrarFalhaEmissaoBoleto({
         idCondominio, idReceita, idIntegracao: credencial.id, provider: credencial.provider,
         valor: valorTotal, dataVencimento: dadosCobranca.dataVencimento,
         payloadEmissao: dadosCobranca, status: 502,
-        message: `Falha ao emitir boleto bancário: ${mensagemBancariaSegura(error)}`,
+        message: MSG_FALHA_EMISSAO, codigo: codigoErroBancario(error),
       });
     }
 
@@ -1171,7 +1205,9 @@ class FinanceiroController {
         idUsuarioSolicitante: this._toInt(req.idcliente, null),
       });
 
-      if (!resultado.ok) return res.status(resultado.status).json({ message: resultado.message });
+      if (!resultado.ok) {
+        return res.status(resultado.status).json({ message: resultado.message, ...(resultado.codigo ? { codigo: resultado.codigo } : {}) });
+      }
 
       // Reemissão manual bem-sucedida: envia o e-mail de cobrança (com PDF)
       // se ainda não saiu — ex.: a emissão na criação da receita falhou.
@@ -1181,7 +1217,7 @@ class FinanceiroController {
     } catch (error) {
       if (bankingGuard.responderErroBancario(res, error)) return undefined;
       logBancarioSeguro('boleto-bancario', error, { operacao: 'emitir' });
-      return res.status(502).json({ message: 'Falha ao emitir boleto bancário.', detail: mensagemBancariaSegura(error) });
+      return res.status(502).json({ message: MSG_FALHA_EMISSAO, codigo: codigoErroBancario(error) });
     }
   }
 
@@ -1234,7 +1270,8 @@ class FinanceiroController {
 
       return res.status(200).json({ data: cobranca });
     } catch (error) {
-      return res.status(500).json({ message: 'Falha ao consultar boleto bancário.', detail: mensagemBancariaSegura(error) });
+      logBancarioSeguro('boleto-bancario', error, { operacao: 'consultar' });
+      return res.status(500).json({ message: 'Falha ao consultar boleto bancário.' });
     }
   }
 
@@ -1278,11 +1315,26 @@ class FinanceiroController {
     } catch (error) {
       if (bankingGuard.responderErroBancario(res, error)) return undefined;
       logBancarioSeguro('boleto-bancario', error, { operacao: 'pdf' });
-      return res.status(502).json({ message: 'Falha ao gerar PDF do boleto bancário.', detail: mensagemBancariaSegura(error) });
+      return res.status(502).json({ message: 'Falha ao gerar PDF do boleto bancário.', codigo: codigoErroBancario(error) });
     }
   }
 
+  async _rollbackSeguro(transaction) {
+    if (transaction && !transaction.finished) await transaction.rollback().catch(() => {});
+  }
+
+  /**
+   * B2.1.2: cancela SOMENTE o boleto válido e elegível da receita.
+   * - Receita precisa existir no condomínio do token.
+   * - Só cobranças situacao = 'emitida' (tentativas com 'erro' nunca são
+   *   escolhidas), com a integração do MESMO condomínio e do MESMO provider.
+   * - Mais de uma emitida → 409 BOLETO_AMBIGUO (nada é cancelado).
+   * - Concorrência: a linha é travada (FOR UPDATE NOWAIT) até o fim; outra
+   *   requisição simultânea recebe 409 BOLETO_OPERACAO_EM_ANDAMENTO. A marcação
+   *   local só ocorre se a linha ainda estiver 'emitida'. Repetir → 422.
+   */
   async cancelarBoletoBancario(req, res) {
+    let transaction = null;
     try {
       const idCondominio = this._toInt(req.id_condominio, null);
       if (!idCondominio) return res.status(403).json({ message: 'Token sem id_condominio.' });
@@ -1292,19 +1344,67 @@ class FinanceiroController {
 
       const idReceita = this._toInt(req.params.id, null);
       const motivo = this._normalizarTextoOuNull(req.body.motivo) || 'Cancelado pelo síndico';
+      const replacements = { idReceita, idCondominio };
 
-      const [cobranca] = await postgres.query(
-        `SELECT cb.id AS id_cobranca, cb.situacao, cb.id_externo, cb.provider AS cb_provider, ib.*
-           FROM "condominio-bh".tb_fin_cobranca_bancaria cb
-           JOIN "condominio-bh".tb_fin_integracao_bancaria ib ON ib.id = cb.id_integracao_bancaria
-          WHERE cb.id_receita = :idReceita AND cb.id_condominio = :idCondominio
-          ORDER BY cb.id DESC LIMIT 1`,
-        { replacements: { idReceita, idCondominio }, type: QueryTypes.SELECT }
+      const [receita] = await postgres.query(
+        `SELECT id FROM "condominio-bh".tb_fin_receitas WHERE id = :idReceita AND id_condominio = :idCondominio`,
+        { replacements, type: QueryTypes.SELECT }
       );
+      if (!receita) {
+        return res.status(404).json({ message: EMISSAO.RECEITA_NAO_ENCONTRADA.message, codigo: EMISSAO.RECEITA_NAO_ENCONTRADA.codigo });
+      }
 
-      if (!cobranca) return res.status(404).json({ message: 'Nenhum boleto bancário emitido para esta receita.' });
-      if (cobranca.situacao === 'cancelada' || cobranca.situacao === 'paga') {
-        return res.status(422).json({ message: `Boleto já está com situação "${cobranca.situacao}", não pode ser cancelado.` });
+      transaction = await postgres.transaction();
+      let emitidas;
+      try {
+        emitidas = await postgres.query(
+          `SELECT cb.id AS id_cobranca, cb.situacao, cb.id_externo, cb.provider AS cb_provider, ib.id AS ib_id, ib.*
+             FROM "condominio-bh".tb_fin_cobranca_bancaria cb
+             LEFT JOIN "condominio-bh".tb_fin_integracao_bancaria ib
+               ON ib.id = cb.id_integracao_bancaria
+              AND ib.id_condominio = cb.id_condominio
+              AND ib.provider = cb.provider
+            WHERE cb.id_receita = :idReceita AND cb.id_condominio = :idCondominio
+              AND cb.situacao = 'emitida'
+            ORDER BY cb.id
+            FOR UPDATE OF cb NOWAIT`,
+          { replacements, type: QueryTypes.SELECT, transaction }
+        );
+      } catch (error) {
+        const sqlstate = (error && (error.parent || error.original || error).code) || null;
+        if (sqlstate === '55P03') {
+          await this._rollbackSeguro(transaction);
+          return res.status(409).json({ message: 'Já existe uma operação em andamento para este boleto. Tente novamente em instantes.', codigo: 'BOLETO_OPERACAO_EM_ANDAMENTO' });
+        }
+        throw error;
+      }
+
+      if (emitidas.length > 1) {
+        await this._rollbackSeguro(transaction);
+        return res.status(409).json({ message: 'Há mais de um boleto emitido para esta receita; nenhum foi cancelado.', codigo: 'BOLETO_AMBIGUO' });
+      }
+      if (emitidas.length === 0) {
+        await this._rollbackSeguro(transaction);
+        const [ultimaValida] = await postgres.query(
+          `SELECT situacao FROM "condominio-bh".tb_fin_cobranca_bancaria
+            WHERE id_receita = :idReceita AND id_condominio = :idCondominio
+              AND situacao IN ('paga', 'cancelada')
+            ORDER BY id DESC LIMIT 1`,
+          { replacements, type: QueryTypes.SELECT }
+        );
+        if (ultimaValida) {
+          return res.status(422).json({
+            message: `Boleto já está com situação "${ultimaValida.situacao}", não pode ser cancelado.`,
+            codigo: ultimaValida.situacao === 'paga' ? 'BOLETO_JA_PAGO' : 'BOLETO_JA_CANCELADO',
+          });
+        }
+        return res.status(404).json({ message: 'Nenhum boleto bancário emitido para esta receita.', codigo: 'BOLETO_NAO_ENCONTRADO' });
+      }
+
+      const cobranca = emitidas[0];
+      if (!cobranca.ib_id) {
+        await this._rollbackSeguro(transaction);
+        return res.status(409).json({ message: 'O boleto não está vinculado a uma integração bancária válida deste condomínio.', codigo: 'BOLETO_INTEGRACAO_DIVERGENTE' });
       }
 
       // B2.1: integração desativada nunca é usada (sem decifrar credenciais).
@@ -1315,9 +1415,11 @@ class FinanceiroController {
       await postgres.query(
         `UPDATE "condominio-bh".tb_fin_cobranca_bancaria
             SET situacao = 'cancelada', updated_at = NOW()
-          WHERE id = :id`,
-        { replacements: { id: cobranca.id_cobranca }, type: QueryTypes.UPDATE }
+          WHERE id = :id AND situacao = 'emitida'
+          RETURNING id`,
+        { replacements: { id: cobranca.id_cobranca }, type: QueryTypes.UPDATE, transaction }
       );
+      await transaction.commit();
 
       await registrarAuditoria({
         req,
@@ -1329,9 +1431,10 @@ class FinanceiroController {
 
       return res.status(200).json({ message: 'Boleto cancelado com sucesso.' });
     } catch (error) {
+      await this._rollbackSeguro(transaction);
       if (bankingGuard.responderErroBancario(res, error)) return undefined;
       logBancarioSeguro('boleto-bancario', error, { operacao: 'cancelar' });
-      return res.status(502).json({ message: 'Falha ao cancelar boleto bancário.', detail: mensagemBancariaSegura(error) });
+      return res.status(502).json({ message: 'Falha ao cancelar boleto bancário.', codigo: codigoErroBancario(error) });
     }
   }
 

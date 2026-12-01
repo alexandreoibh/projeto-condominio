@@ -34,6 +34,9 @@ descrever('contenção bancária em PostgreSQL real', () => {
       '20260929000002-alter-tb-fin-integracao-bancaria-add-multa-juros']) {
       await require(`../../src/database/migrations/${m}`).up({ sequelize });
     }
+    // B2.1.2: o cancelamento confere a receita no condomínio (tabela mínima para o teste).
+    await sequelize.query(`CREATE TABLE ${S}.tb_fin_receitas (id INTEGER PRIMARY KEY, id_condominio INTEGER NOT NULL)`);
+    await sequelize.query(`INSERT INTO ${S}.tb_fin_receitas (id, id_condominio) VALUES (10, 1), (11, 1), (20, 1), (21, 1), (22, 1), (23, 2), (24, 1), (25, 1)`);
     require('../helpers/fakeDb')._fake.delegarPara(sequelize);
     credentialCipher = require('../../src/integrations/shared/credentialCipher');
     bankingGuard = require('../../src/integrations/shared/bankingGuard');
@@ -152,5 +155,105 @@ descrever('contenção bancária em PostgreSQL real', () => {
     } finally {
       delete process.env.BANKING_INTEGRATIONS_ENABLED;
     }
+  });
+
+  // ── B2.1.2: cancelamento seleciona só o boleto válido e elegível ─────────
+  describe('B2.1.2: cancelamento (SQL real)', () => {
+    let controller;
+    const situacao = async (idExterno) => (await q(`SELECT situacao FROM ${S}.tb_fin_cobranca_bancaria WHERE id_externo = :e`, { e: idExterno }))[0].situacao;
+    const urlsBanco = () => global.fetch.mock.calls.map((c) => String(c[0])).filter((u) => !u.includes('/oauth/'));
+    const cancelar = async (idReceita, req = reqSindico(idReceita)) => {
+      const res = criarRes();
+      await controller.cancelarBoletoBancario(req, res);
+      return res;
+    };
+
+    beforeAll(async () => {
+      const c = (v) => credentialCipher.encrypt(v);
+      await sequelize.query(
+        `INSERT INTO ${S}.tb_fin_integracao_bancaria (id, id_condominio, provider, ambiente, client_id, client_secret_cifrado, certificado_cifrado, chave_privada_cifrada, ativo)
+         VALUES (3, 2, 'inter', 'sandbox', 'cliente-outro-condominio', :s, :c, :k, true)`,
+        { replacements: { s: c('segredo-3'), c: c('Y2VydA=='), k: c('a2V5') } }
+      );
+      // A ordem de inserção define os ids: a tentativa com ERRO é MAIS RECENTE que a emitida (r20).
+      await sequelize.query(
+        `INSERT INTO ${S}.tb_fin_cobranca_bancaria (id_condominio, id_receita, id_integracao_bancaria, provider, tipo_cobranca, situacao, id_externo, valor, data_vencimento)
+         VALUES (1, 20, 1, 'inter', 'boleto', 'emitida', 'ext-c20', 100, '2099-12-10'),
+                (1, 20, 1, 'inter', 'boleto', 'erro', 'erro-20-1', 100, '2099-12-10'),
+                (1, 21, 1, 'inter', 'boleto', 'emitida', 'ext-c21a', 100, '2099-12-10'),
+                (1, 21, 1, 'inter', 'boleto', 'emitida', 'ext-c21b', 100, '2099-12-10'),
+                (1, 22, 1, 'inter', 'boleto', 'erro', 'erro-22-1', 100, '2099-12-10'),
+                (1, 22, NULL, 'desconhecido', 'boleto', 'erro', 'erro-22-2', 100, '2099-12-10'),
+                (2, 23, 3, 'inter', 'boleto', 'emitida', 'ext-c23', 100, '2099-12-10'),
+                (1, 24, 3, 'inter', 'boleto', 'emitida', 'ext-c24', 100, '2099-12-10'),
+                (1, 25, 1, 'inter', 'boleto', 'emitida', 'ext-c25', 100, '2099-12-10')`
+      );
+      controller = new (require('../../src/controllers/financeiroController'))();
+    });
+    beforeEach(() => { process.env.BANKING_INTEGRATIONS_ENABLED = 'true'; });
+    afterEach(() => { delete process.env.BANKING_INTEGRATIONS_ENABLED; });
+
+    test('tentativa com erro MAIS RECENTE: cancela a emitida (não a tentativa); repetir → 422 BOLETO_JA_CANCELADO', async () => {
+      const res = await cancelar(20);
+      expect([res.statusCode, res.body]).toEqual([200, { message: 'Boleto cancelado com sucesso.' }]);
+      expect(urlsBanco().some((u) => u.includes('ext-c20'))).toBe(true);
+      expect(urlsBanco().some((u) => u.includes('erro-20-1'))).toBe(false);
+      expect(await situacao('ext-c20')).toBe('cancelada');
+      expect(await situacao('erro-20-1')).toBe('erro');
+      global.fetch.mockClear();
+      const repetida = await cancelar(20);
+      expect(repetida.statusCode).toBe(422);
+      expect(repetida.body).toEqual({ message: 'Boleto já está com situação "cancelada", não pode ser cancelado.', codigo: 'BOLETO_JA_CANCELADO' });
+      expect(global.fetch).not.toHaveBeenCalled();
+    });
+
+    test('duas emitidas → 409 BOLETO_AMBIGUO, nada cancelado nem enviado ao banco', async () => {
+      const res = await cancelar(21);
+      expect(res.statusCode).toBe(409);
+      expect(res.body.codigo).toBe('BOLETO_AMBIGUO');
+      expect(global.fetch).not.toHaveBeenCalled();
+      expect([await situacao('ext-c21a'), await situacao('ext-c21b')]).toEqual(['emitida', 'emitida']);
+    });
+
+    test('só tentativas com erro → 404 BOLETO_NAO_ENCONTRADO, sem banco', async () => {
+      const res = await cancelar(22);
+      expect([res.statusCode, res.body.codigo]).toEqual([404, 'BOLETO_NAO_ENCONTRADO']);
+      expect(global.fetch).not.toHaveBeenCalled();
+    });
+
+    test('isolamento entre condomínios: receita de outro condomínio → 404, sem banco', async () => {
+      const res = await cancelar(23);
+      expect([res.statusCode, res.body.codigo]).toEqual([404, 'BOLETO_RECEITA_NAO_ENCONTRADA']);
+      expect(global.fetch).not.toHaveBeenCalled();
+      expect(await situacao('ext-c23')).toBe('emitida');
+    });
+
+    test('boleto ligado à integração de OUTRO condomínio → 409 BOLETO_INTEGRACAO_DIVERGENTE, sem decifrar', async () => {
+      const decrypt = jest.spyOn(credentialCipher, 'decrypt');
+      try {
+        const res = await cancelar(24);
+        expect([res.statusCode, res.body.codigo]).toEqual([409, 'BOLETO_INTEGRACAO_DIVERGENTE']);
+        expect(decrypt).not.toHaveBeenCalled();
+        expect(global.fetch).not.toHaveBeenCalled();
+      } finally { decrypt.mockRestore(); }
+    });
+
+    test('concorrência: boleto travado por outra operação → 409 BOLETO_OPERACAO_EM_ANDAMENTO', async () => {
+      const t = await sequelize.transaction();
+      try {
+        await sequelize.query(`SELECT id FROM ${S}.tb_fin_cobranca_bancaria WHERE id_externo = 'ext-c25' FOR UPDATE`, { transaction: t });
+        const res = await cancelar(25);
+        expect([res.statusCode, res.body.codigo]).toEqual([409, 'BOLETO_OPERACAO_EM_ANDAMENTO']);
+        expect(global.fetch).not.toHaveBeenCalled();
+      } finally { await t.rollback(); }
+      expect(await situacao('ext-c25')).toBe('emitida');
+    });
+
+    test('bloqueio global: 503 antes de qualquer consulta à cobrança', async () => {
+      delete process.env.BANKING_INTEGRATIONS_ENABLED;
+      const res = await cancelar(25);
+      expect([res.statusCode, res.body.codigo]).toEqual([503, 'BANKING_DISABLED']);
+      expect(await situacao('ext-c25')).toBe('emitida');
+    });
   });
 });

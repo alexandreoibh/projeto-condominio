@@ -2,7 +2,7 @@ const cron = require('node-cron');
 const { QueryTypes } = require('sequelize');
 const postgres = require('../database/postgres');
 const FinanceiroController = require('../controllers/financeiroController');
-const { mensagemSegura: mensagemBancariaSegura } = require('../integrations/shared/erroBancario');
+const { logSeguro } = require('../integrations/shared/erroBancario');
 
 const financeiroController = new FinanceiroController();
 
@@ -175,11 +175,12 @@ async function gerarReceitasRotina({ limite = null } = {}) {
               resumo.boletos.emitidos += 1;
             } else {
               resumo.boletos.falhas += 1;
-              console.warn(`[gerarReceitasRotina] Emissão automática de boleto falhou para receita id=${idReceitaGerada}: ${resultadoBoleto.message}`);
+              // B2.1.2: só o código estável (a mensagem já é local, mas o log fica sem texto).
+              console.warn(`[gerarReceitasRotina] Emissão automática de boleto falhou para receita id=${idReceitaGerada}: ${JSON.stringify({ status: resultadoBoleto.status || null, codigo: resultadoBoleto.codigo || null })}`);
             }
           } catch (boletoErr) {
             resumo.boletos.falhas += 1;
-            console.error(`[gerarReceitasRotina] Erro ao emitir boleto automático para receita id=${idReceitaGerada}: ${mensagemBancariaSegura(boletoErr)}`);
+            logSeguro('gerarReceitasRotina', boletoErr, { etapa: 'emitir_boleto', id_receita: idReceitaGerada });
           }
 
           // E-mail de cobrança ao morador (best-effort, nunca lança).
@@ -190,7 +191,7 @@ async function gerarReceitasRotina({ limite = null } = {}) {
         }
       } catch (err) {
         resumo.erros.push({ id_rotina: rotina.id, mensagem: err?.message || String(err) });
-        console.error(`[gerarReceitasRotina] Erro ao processar rotina id=${rotina.id}:`, err?.message);
+        logSeguro('gerarReceitasRotina', err, { id_rotina: rotina.id });
       }
     }
 
@@ -227,7 +228,7 @@ cron.schedule(
     console.log('[gerarReceitasRotina] Iniciando geração de receitas de rotina...');
     gerarReceitasRotina()
       .then((resumo) => console.log('[gerarReceitasRotina] Concluído:', JSON.stringify(resumo)))
-      .catch((err) => console.error('[gerarReceitasRotina] Erro inesperado:', err?.message));
+      .catch((err) => logSeguro('gerarReceitasRotina', err, { etapa: 'agendada' }));
   },
   { timezone: 'America/Sao_Paulo' }
 );

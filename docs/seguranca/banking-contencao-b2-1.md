@@ -96,6 +96,8 @@ As respostas não expõem configuração interna, nomes de variáveis nem segred
 - Erros de rede, redirecionamento ou destino viram "Falha de comunicação com o banco." / "Destino bancário não autorizado.", sem URL nem mensagem do Node.
 
 ## Sanitização (`src/integrations/shared/erroBancario.js`)
+> **Substituído na B2.1.2:** nenhum texto do banco é mais repassado (ver seção "Sigilo" da B2.1.2).
+
 - Mensagens de **negócio** do banco (4xx) são preservadas para o síndico, mas limpas: sem caracteres de controle, URLs, e-mails nem sequências numéricas longas (CPF, CNPJ, conta), e com no máximo 200 caracteres.
 - 5xx, rede e redirecionamento → "Falha de comunicação com o banco.". Erros internos (decifragem, chave ausente, TLS, SQL, código) → "Falha interna na integração bancária.".
 - Logs bancários (`logSeguro`) registram só tipo, status, código e contexto.
@@ -173,3 +175,132 @@ Alternativas (decisão do produto):
 - `tests/bankingSanitizacaoEstados.test.js`: sanitização (respostas, banco e logs) e os quatro estados.
 - `tests/bankingFinanceiroFluxos.test.js`: receitas via HTTP, rotina recorrente, os três cenários de e-mail e operações internas.
 - `tests/pg/bankingContencao.pg.test.js`: PDF e cancelamento inativos em SQL real e rotação invalidando o cache.
+
+---
+
+# B2.1.2 — Limite de senha, normalização, sigilo, cancelamento e códigos
+
+## Limite de tentativas da `senha_atual` (`src/helpers/reautenticacao.js`, `reautenticacaoLimite.js`)
+- **Motor:** reaproveita o do login (`helpers/loginBruteForce.js`, tabela `tb_login_tentativa`, migration `20261129000001`, já usada em produção pelo login). **Nenhuma migration nova.** As chaves usam o prefixo `rsa:` e ficam separadas das do login (`lbf:`).
+  - Estado persistente e compartilhado entre instâncias.
+  - Reserva atômica num único `INSERT … ON CONFLICT` por requisição.
+  - Janela de 15 min por inatividade e bloqueio de 15 min **nunca renovado**.
+  - As reservas negadas são devolvidas.
+- **Usuário (`rsa:u:<id>`), 5 tentativas inválidas.** Vale para qualquer IP e qualquer condomínio. Soma PUT, DELETE e os três `conectar`. Senha correta zera a contagem; senha ausente não conta.
+- **IP (`rsa:ip:<ip>`), 30 tentativas, complementar.** Só entra com IP confiável: cliente direto, ou proxy autenticado (`X-Proxy-Key` + `X-Client-IP`). IPv6 é agrupado no /64.
+  - Com origem em proxy confiável **sem** chave, a dimensão é omitida. É o caso do proxy bancário atual do PHP, que não envia `X-Proxy-Key`. Sem isso, todos os síndicos atrás da VPS cairiam num único IP.
+  - **Recomendação ao frontend:** enviar os cabeçalhos de proxy autenticado também nas rotas bancárias.
+- **Ordem das etapas:**
+  1. reserva **antes** do bcrypt;
+  2. bloqueado → **429**, com `Retry-After` e `{ message, error_code: 'current_password_rate_limited', codigo: 'REAUTH_RATE_LIMITED', retry_after }`;
+  3. a 5ª inválida já recebe 429, como no login.
+- **Fail closed:** mecanismo indisponível → **503** `{ error_code: 'current_password_check_unavailable', codigo: 'REAUTH_UNAVAILABLE' }`, sem bcrypt e sem a operação. O log traz só a operação, o tipo e o SQLSTATE.
+- **Dados guardados:** nada de senha, hash ou credencial nas chaves, nas linhas ou nos logs. As chaves contêm só o id numérico e o IP.
+- **Contenção administrativa:**
+  - o interruptor `BANKING_INTEGRATIONS_ENABLED` independe do limitador e do banco de dados;
+  - o bloqueio é por usuário, então outro Admin ou Síndico continua podendo desativar;
+  - desbloqueio manual (DBA, com registro): `DELETE FROM "condominio-bh".tb_login_tentativa WHERE chave = 'rsa:u:<id>';`.
+
+## Saldo e extrato (`src/integrations/shared/normalizacaoBancaria.js`)
+- Os services devolvem a resposta **bruta** só ao normalizador. A API responde com objetos novos e allowlist explícita.
+- **Saldo:** `{ saldo: number (2 casas), atualizado_em }`.
+  - Ausente, `null`, NaN, texto, mais de 2 casas, fora de ±1e13 ou estrutura desconhecida → **502** `BANKING_BALANCE_UNAVAILABLE`.
+  - **Nunca vira zero.** Um zero real do banco continua válido.
+- **Extrato:** `{ data: [{ dataEntrada 'AAAA-MM-DD', tipoOperacao 'C'|'D', valor '0.00', tipoTransacao?, titulo? (≤60), descricao? (≤120) }] }`.
+  - `tipoTransacao` ∈ PIX, PAGAMENTO, DEPOSITO_BOLETO, BOLETO_COBRANCA, INVESTIMENTO, ESTORNO, JUROS, IMPOSTO.
+  - **Qualquer** item inválido, estrutura desconhecida ou mais de 5000 itens → **502** `BANKING_STATEMENT_UNAVAILABLE`. Nunca se apresenta um extrato parcial.
+  - Lista vazia válida → `data: []`.
+- Período: `dataInicio`/`dataFim` em `AAAA-MM-DD`, com data válida e início ≤ fim. Caso contrário, **422** `EXTRATO_PERIODO_INVALIDO`, sem chamar o banco.
+- **Formatos — nenhum homologado com resposta real de banco neste projeto:**
+
+| Provider | Saldo | Extrato | Fonte |
+|---|---|---|---|
+| Inter | aceito (`referencia`): `disponivel` | aceito (`referencia`): `transacoes[]` com `dataEntrada`\|`dataLancamento`, `tipoOperacao`, `valor`, `tipoTransacao`\|`tipoLancamento`, `titulo`, `descricao` | clientes de referência citados em `interExtratoService.js` |
+| Bradesco | **não homologado** → 502 | aceito (`referencia`): `extratoPorPeriodo.lstLancamentoMensal[]` (`DD/MM/AAAA`, `+`/`-`, `"1.234,56"`) | exemplo real da collection Postman do sandbox |
+| Itaú | **não homologado** → 502 | **não homologado** → 502 | "TODO confirmar" no código |
+
+  Formatos não homologados são recusados **antes** da rede e da decifragem. Quando um formato for homologado com resposta real, basta atualizar `FORMATOS` e os leitores, com testes.
+
+## Sigilo (`src/integrations/shared/erroBancario.js`)
+- **Nenhum texto externo** (banco, Node, SQL) chega a respostas, banco de dados ou logs. A classificação usa a natureza do erro (classe e status), não regex sobre o texto. Mensagens locais e códigos:
+  - recusa 4xx → "O banco recusou a operação.", `BANKING_PROVIDER_REJECTED`;
+  - 401/403 → "O banco recusou as credenciais.", `BANKING_PROVIDER_AUTH`;
+  - rede, timeout, redirecionamento ou 5xx → "Falha de comunicação com o banco.", `BANKING_COMMUNICATION_ERROR`;
+  - interno → "Falha interna na integração bancária.", `BANKING_INTERNAL_ERROR`.
+- **Valores gravados antes da B2.1.2:** são exibidos por **allowlist de mensagens**. Qualquer outro valor vira mensagem genérica.
+  - `ultimo_erro` → "Falha na última verificação com o banco.";
+  - `erro_emissao_boleto.mensagem` → "Não foi possível emitir o boleto bancário.".
+- Os 5xx bancários não trazem mais `detail`: trazem `codigo`. O `logSeguro` registra só a classe, o status, o código local e o contexto. O `codigoProvider` do banco não entra mais.
+- **Textos do extrato** (`titulo` e `descricao`) passam por três barreiras:
+  1. comparação **direta** com os valores conhecidos (`client_id`, colunas cifradas e o token usado na chamada): se houver correspondência, o texto inteiro vira `[oculto]`;
+  2. palavra com 20 ou mais caracteres de alfabeto de token (base64, hex, JWT), misturando letras e dígitos → `[oculto]`;
+  3. sequências com 6 ou mais dígitos → `[dado]`.
+
+  Além disso, caracteres de controle e invisíveis são removidos e o texto é cortado no limite.
+- **Risco residual:** nomes de pagadores, chaves Pix curtas (e-mail ou telefone) e textos livres de terceiros continuam em `descricao`. Esses dados são necessários para a conciliação e o frontend aplica a própria máscara.
+- **Logs de** `gerarReceitasRotina` e `cobrancaBancariaRepository`: sem `err.message`.
+
+## Cancelamento de boleto (`financeiroController.cancelarBoletoBancario`)
+- **Seleção:** a receita precisa existir no condomínio do token. São consideradas só cobranças `emitida`, com a integração do **mesmo condomínio e mesmo provider**. Tentativas com `erro` nunca são escolhidas.
+- **Resultados possíveis:**
+  - mais de uma emitida → **409** `BOLETO_AMBIGUO` (nada é cancelado);
+  - integração divergente → **409** `BOLETO_INTEGRACAO_DIVERGENTE`;
+  - nenhuma emitida → 422 `BOLETO_JA_PAGO`/`BOLETO_JA_CANCELADO` (mensagens de antes) ou 404 `BOLETO_NAO_ENCONTRADO`.
+- **Concorrência:** transação com `FOR UPDATE OF cb NOWAIT`. Outra operação simultânea → **409** `BOLETO_OPERACAO_EM_ANDAMENTO`. A marcação local só ocorre se a linha ainda estiver `emitida`. Repetir → 422.
+- **Limite:** a transação fica aberta durante a chamada ao banco, até 15 s. Um webhook simultâneo sobre a mesma cobrança espera.
+
+## Códigos nos erros da emissão
+As mensagens são **inalteradas**, porque o F2.1.1 compara por igualdade. Os códigos:
+
+| Situação | Código |
+|---|---|
+| Receita inexistente (404) | `BOLETO_RECEITA_NAO_ENCONTRADA` |
+| Receita não está em aberto | `BOLETO_RECEITA_NAO_EM_ABERTO` |
+| Unidade sem CPF | `BOLETO_UNIDADE_SEM_CPF` |
+| Morador sem CPF | `BOLETO_MORADOR_SEM_CPF` |
+| Condomínio sem endereço | `BOLETO_CONDOMINIO_SEM_ENDERECO` |
+| Vencimento no passado | `BOLETO_VENCIMENTO_PASSADO` |
+| Sem integração | `BOLETO_SEM_INTEGRACAO` |
+| Integração inativa | `BOLETO_INTEGRACAO_INATIVA` |
+| Multa/juros não configurados | `BOLETO_MULTA_JUROS_NAO_CONFIGURADOS` |
+| Corrida com o interruptor (503) | `BANKING_DISABLED` |
+| Recusa do banco (502) | códigos `BANKING_*` acima |
+
+A recusa do banco devolve a mensagem fixa "Falha ao emitir boleto bancário.", sem sufixo.
+
+## Testes da B2.1.2
+- `tests/bankingReautenticacao.test.js`:
+  - 429 com `Retry-After`;
+  - simultâneas (só 5 chegam ao bcrypt);
+  - expiração sem renovação;
+  - isolamento entre usuários e entre condomínios;
+  - senha ausente;
+  - 503 fail closed;
+  - dimensão de IP;
+  - nada sensível persistido.
+- `tests/pg/reautenticacaoLimite.pg.test.js`: SQL real.
+  - 20 simultâneas → 5 avaliadas;
+  - duas "instâncias" (pools separados) compartilhando o limite;
+  - expiração;
+  - isolamento;
+  - tabela ausente → 503.
+- `tests/bankingNormalizacao.test.js`:
+  - saldo ausente ou inválido;
+  - extratos com estruturas desconhecidas;
+  - segredos (JWT, hex, base64, `client_id`, token usado);
+  - período;
+  - formatos não homologados sem rede;
+  - bloqueio global.
+- `tests/bankingCodigosSigilo.test.js`:
+  - códigos dos 422 com as mensagens do F2.1.1;
+  - 4xx do banco sem texto em resposta, banco de dados e log;
+  - allowlist de `ultimo_erro` e `erro_emissao_boleto`.
+- `tests/pg/bankingContencao.pg.test.js`: cancelamento em SQL real.
+  - erro mais recente que a emitida;
+  - duas emitidas;
+  - só erros;
+  - outro condomínio;
+  - integração divergente;
+  - linha travada;
+  - repetição;
+  - bloqueio global.

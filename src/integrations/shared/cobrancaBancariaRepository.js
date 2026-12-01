@@ -3,6 +3,7 @@
 const { QueryTypes } = require('sequelize');
 const postgres = require('../../database/postgres');
 const { despacharEmail } = require('../../service/emailDispatchService');
+const { logSeguro } = require('./erroBancario');
 
 /**
  * Busca os dados da receita/unidade/condomínio e dispara os e-mails de
@@ -33,7 +34,7 @@ async function _notificarCobrancaPaga(cobranca, valorRecebido = null) {
       { replacements: { idReceita: cobranca.id_receita, idCondominio: cobranca.id_condominio }, type: QueryTypes.SELECT }
     );
   } catch (err) {
-    console.error(`[cobrancaBancariaRepository] Erro ao buscar dados da receita id=${cobranca.id_receita} para notificação de pagamento:`, err?.message);
+    logSeguro('cobrancaBancariaRepository', err, { etapa: 'dados_notificacao', id_receita: cobranca.id_receita });
     return;
   }
 
@@ -73,7 +74,7 @@ async function _notificarCobrancaPaga(cobranca, valorRecebido = null) {
       });
     }
   } catch (err) {
-    console.error(`[cobrancaBancariaRepository] Erro ao notificar moradores do pagamento da cobrança id=${cobranca.id}:`, err?.message);
+    logSeguro('cobrancaBancariaRepository', err, { etapa: 'notificar_moradores', id_cobranca: cobranca.id });
   }
 
   try {
@@ -96,7 +97,7 @@ async function _notificarCobrancaPaga(cobranca, valorRecebido = null) {
       });
     }
   } catch (err) {
-    console.error(`[cobrancaBancariaRepository] Erro ao notificar síndico do pagamento da cobrança id=${cobranca.id}:`, err?.message);
+    logSeguro('cobrancaBancariaRepository', err, { etapa: 'notificar_sindico', id_cobranca: cobranca.id });
   }
 }
 

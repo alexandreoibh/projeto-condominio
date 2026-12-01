@@ -17,16 +17,6 @@ function _paraDataBradesco(dataIso) {
   return `${dia}${mes}${ano}`;
 }
 
-/**
- * Converte "DD/MM/AAAA" (formato do extrato Bradesco) para ISO YYYY-MM-DD.
- *
- * @param {string} dataBr
- */
-function _paraIso(dataBr) {
-  const [dia, mes, ano] = dataBr.split('/');
-  return `${ano}-${mes}-${dia}`;
-}
-
 async function _headers(credencial) {
   const accessToken = await obterAccessToken(credencial);
   return {
@@ -44,7 +34,7 @@ async function _headers(credencial) {
  * defensivo ao campo de saldo.
  *
  * @param {object} credencial Linha de tb_fin_integracao_bancaria (campos *_cifrado ainda cifrados).
- * @returns {Promise<{disponivel: number, atualizadoEm: string}>}
+ * @returns {Promise<{bruto: object, segredos: string[]}>} Resposta BRUTA (formato não homologado; B2.1.2).
  */
 async function consultarSaldo(credencial) {
   const { accessToken, certificadoBase64, chavePrivadaBase64 } = await _headers(credencial);
@@ -61,10 +51,9 @@ async function consultarSaldo(credencial) {
 
   // TODO confirmar contra chamada real — nome exato do campo de saldo
   // disponível no payload de resposta do Bradesco.
-  return {
-    disponivel: resposta?.saldoDisponivel ?? resposta?.disponivel,
-    atualizadoEm: new Date().toISOString(),
-  };
+  // B2.1.2: formato NÃO homologado — o controller recusa antes de chamar
+  // (normalizacaoBancaria.FORMATOS). Mantido bruto para a futura homologação.
+  return { bruto: resposta, segredos: [accessToken] };
 }
 
 /**
@@ -85,7 +74,7 @@ async function consultarSaldo(credencial) {
  * @param {object} credencial
  * @param {string} dataInicio Formato YYYY-MM-DD.
  * @param {string} dataFim Formato YYYY-MM-DD.
- * @returns {Promise<object[]>} Lista de transações normalizada, mesmo shape usado por Inter/Itaú.
+ * @returns {Promise<{bruto: object, segredos: string[]}>} Resposta BRUTA (só para o normalizador).
  */
 async function consultarExtrato(credencial, dataInicio, dataFim) {
   const { accessToken, certificadoBase64, chavePrivadaBase64 } = await _headers(credencial);
@@ -106,20 +95,11 @@ async function consultarExtrato(credencial, dataInicio, dataFim) {
     },
   });
 
-  const lancamentos = resposta?.extratoPorPeriodo?.lstLancamentoMensal || [];
-
-  return lancamentos.map((item) => ({
-    dataEntrada: _paraIso(item.dataLancamento),
-    // Confirmado via collection: sinalLancamento é "+" (crédito) ou "-"
-    // (débito), separado do valor — normalizado para tipoOperacao "C"/"D"
-    // como já usado por interExtratoService/itauExtratoService.
-    tipoOperacao: item.sinalLancamento === '-' ? 'D' : 'C',
-    // valorLancamento vem como string com vírgula decimal (ex: "700,00") —
-    // convertido para string numérica com ponto, mesmo formato do Inter/Itaú.
-    valor: String(item.valorLancamento || '0').replace(/\./g, '').replace(',', '.'),
-    titulo: item.descritivoLancamentoAbreviado || '',
-    descricao: item.descritivoLancamentoCompleto || item.segundaLinhalLancamento || '',
-  }));
+  // B2.1.2: normalização única em normalizacaoBancaria.normalizarExtrato
+  // (validação estrita; item inválido torna o extrato inteiro indisponível).
+  // Campos confirmados via collection: dataLancamento "DD/MM/AAAA",
+  // sinalLancamento "+"/"-", valorLancamento "700,00", descritivos.
+  return { bruto: resposta, segredos: [accessToken] };
 }
 
 module.exports = { consultarSaldo, consultarExtrato };

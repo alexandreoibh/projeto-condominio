@@ -12,7 +12,7 @@ const { sessao, PERFIL } = require('./helpers/tokens');
 const credentialCipher = require('../src/integrations/shared/credentialCipher');
 const BankingHttpError = require('../src/integrations/shared/bankingHttpError');
 const bankingGuard = require('../src/integrations/shared/bankingGuard');
-const { mensagemSegura, logSeguro, MSG_INTERNA, MSG_COMUNICACAO } = require('../src/integrations/shared/erroBancario');
+const { mensagemSegura, codigoErroBancario, logSeguro, MSG_INTERNA, MSG_COMUNICACAO } = require('../src/integrations/shared/erroBancario');
 const FinanceiroController = require('../src/controllers/financeiroController');
 
 const { on, callsMatching } = fakeDb._fake;
@@ -51,10 +51,14 @@ function semVazamento(...textos) {
 const resp = (status, corpo) => ({ ok: status < 400, status, text: async () => JSON.stringify(corpo) });
 
 describe('mensagemSegura / logSeguro', () => {
-  test('erro de negócio do banco (4xx): mantém o motivo, sem documentos, URL e e-mail', () => {
-    const m = mensagemSegura(new BankingHttpError(SENSIVEL, { status: 400 }));
-    expect(m).toMatch(/^O banco recusou a operação: Conta \[dado\] do CPF \[dado\] bloqueada; ver \[url\] ou \[email\]$/);
-    expect(m.length).toBeLessThanOrEqual(240);
+  // B2.1.2: nenhum texto do banco é repassado (antes: texto limpo por regex).
+  test('erro de negócio do banco (4xx): só mensagem local e código estável, sem o texto do banco', () => {
+    const e = new BankingHttpError(SENSIVEL, { status: 400 });
+    expect(mensagemSegura(e)).toBe('O banco recusou a operação.');
+    expect(codigoErroBancario(e)).toBe('BANKING_PROVIDER_REJECTED');
+    const auth401 = new BankingHttpError(SENSIVEL, { status: 401 });
+    expect(mensagemSegura(auth401)).toBe('O banco recusou as credenciais.');
+    expect(codigoErroBancario(auth401)).toBe('BANKING_PROVIDER_AUTH');
   });
 
   test('5xx, rede, redirecionamento e destino → mensagens neutras', () => {
@@ -78,7 +82,7 @@ describe('mensagemSegura / logSeguro', () => {
   test('logSeguro grava só tipo, status, código e contexto (nunca a mensagem)', () => {
     logSeguro('teste', new BankingHttpError(SENSIVEL, { status: 400, codigoProvider: 'ERRO<script>/../x' }), { id: 1 });
     const linhaLog = logs[2].mock.calls[0][0];
-    expect(linhaLog).toBe('[teste] {"erro":"BankingHttpError","status":400,"codigo":"ERROscript..x","natureza":null,"id":1}');
+    expect(linhaLog).toBe('[teste] {"erro":"BankingHttpError","status":400,"codigo":"BANKING_PROVIDER_REJECTED","natureza":null,"id":1}');
     semVazamento();
   });
 });
@@ -97,8 +101,9 @@ describe('rotas bancárias não vazam detalhes', () => {
     expect(res.status).toBe(502);
     // 5xx: o middleware global (app.js) retira "detail" da resposta e o registra
     // no log — agora só a versão sanitizada chega ao log.
-    expect(res.body).toEqual({ message: 'Falha ao consultar saldo bancário.' });
-    expect(textoLogs()).toContain('O banco recusou a operação: Conta [dado] do CPF [dado]');
+    expect(res.body).toEqual({ message: 'Falha ao consultar saldo bancário.', codigo: 'BANKING_PROVIDER_REJECTED' });
+    expect(textoLogs()).toContain('BANKING_PROVIDER_REJECTED');
+    expect(textoLogs()).not.toMatch(/Conta|bloqueada/);
     semVazamento(res.body);
   });
 
@@ -117,7 +122,9 @@ describe('rotas bancárias não vazam detalhes', () => {
     const res = await auth(request(app).get(`${BASE}/5/extrato?dataInicio=2026-11-01&dataFim=2026-11-30`), sindico());
     expect(res.status).toBe(502);
     expect(res.body.detail).toBeUndefined();
-    expect(textoLogs()).toContain(MSG_INTERNA);
+    expect(res.body).toEqual({ message: 'Falha ao consultar extrato bancário.', codigo: 'BANKING_INTERNAL_ERROR' });
+    expect(textoLogs()).toContain('BANKING_INTERNAL_ERROR');
+    expect(mensagemSegura(new Error('x'))).toBe(MSG_INTERNA);
     semVazamento(res.body);
   });
 
@@ -125,7 +132,9 @@ describe('rotas bancárias não vazam detalhes', () => {
     global.fetch = jest.fn(async () => { throw Object.assign(new Error('connect ECONNREFUSED 10.1.2.3:443'), { type: 'system' }); });
     const res = await auth(request(app).get(`${BASE}/5/saldo`), sindico());
     expect(res.body.detail).toBeUndefined();
-    expect(textoLogs()).toContain(MSG_COMUNICACAO);
+    expect(res.body).toEqual({ message: 'Falha ao consultar saldo bancário.', codigo: 'BANKING_COMMUNICATION_ERROR' });
+    expect(textoLogs()).toContain('BANKING_COMMUNICATION_ERROR');
+    expect(MSG_COMUNICACAO).toBe('Falha de comunicação com o banco.');
     semVazamento(res.body);
   });
 });
@@ -174,10 +183,10 @@ describe('estados da integração', () => {
   });
 
   test.each([
-    ['sem_integracao', [], 'true', 422, 'Nenhuma integração bancária ativa para este condomínio.'],
-    ['inativa', [{ ativo: false }], 'true', 422, 'Integração bancária inativa.'],
-    ['bloqueada', [{ ativo: true }], undefined, 503, 'Integração bancária temporariamente indisponível.']
-  ])('emissão automática: %s, sem ler credenciais', async (_s, linhasAtivo, flag, status, mensagem) => {
+    ['sem_integracao', [], 'true', 422, 'Nenhuma integração bancária ativa para este condomínio.', 'BOLETO_SEM_INTEGRACAO'],
+    ['inativa', [{ ativo: false }], 'true', 422, 'Integração bancária inativa.', 'BOLETO_INTEGRACAO_INATIVA'],
+    ['bloqueada', [{ ativo: true }], undefined, 503, 'Integração bancária temporariamente indisponível.', 'BANKING_DISABLED']
+  ])('emissão automática: %s, sem ler credenciais', async (_s, linhasAtivo, flag, status, mensagem, codigo) => {
     if (flag === undefined) delete process.env.BANKING_INTEGRATIONS_ENABLED;
     on(/FROM "condominio-bh"\.tb_fin_receitas r\b/, () => [{
       id: 3, id_condominio: 1, valor: '100.00', valor_fundo_reserva: '0', data_vencimento: '2099-12-10', situacao: 'em_aberto',
@@ -186,7 +195,7 @@ describe('estados da integração', () => {
     }]);
     on(/SELECT ativo FROM "condominio-bh"\.tb_fin_integracao_bancaria/, () => linhasAtivo);
     const r = await new FinanceiroController()._emitirBoletoBancarioParaReceita({ idCondominio: 1, idReceita: 3, idUsuarioSolicitante: 20 });
-    expect(r).toEqual({ ok: false, status, message: mensagem });
+    expect(r).toEqual({ ok: false, status, message: mensagem, codigo });
     expect(callsMatching(/SELECT \* FROM "condominio-bh"\.tb_fin_integracao_bancaria/)).toHaveLength(0);
     expect(global.fetch).not.toHaveBeenCalled();
   });

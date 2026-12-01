@@ -8,7 +8,8 @@ const credentialCipher = require('../integrations/shared/credentialCipher');
 const bankingProviderRegistry = require('../integrations/bankingProviderRegistry');
 const { responderErroBancario, BankingIntegrationInactiveError } = require('../integrations/shared/bankingGuard');
 const { situacaoBancaria, estadoIntegracao } = require('../integrations/shared/situacaoBancaria');
-const { mensagemSegura, logSeguro } = require('../integrations/shared/erroBancario');
+const { codigoErroBancario, ultimoErroExibivel, logSeguro } = require('../integrations/shared/erroBancario');
+const normalizacao = require('../integrations/shared/normalizacaoBancaria');
 
 const PERFIS_GESTAO = new Set(['Admin', 'Sindico', 'Sub-Sindico']);
 const AMBIENTES_VALIDOS = new Set(['sandbox', 'production']);
@@ -18,6 +19,14 @@ class IntegracaoBancariaController {
   // editável "tb-usuarios".tipo.
   _isGestor(req) {
     return permissoes.ehGestor(req);
+  }
+
+  // AAAA-MM-DD de calendário válido.
+  _dataValida(texto) {
+    const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(String(texto));
+    if (!m) return false;
+    const d = new Date(Date.UTC(Number(m[1]), Number(m[2]) - 1, Number(m[3])));
+    return d.getUTCFullYear() === Number(m[1]) && d.getUTCMonth() === Number(m[2]) - 1 && d.getUTCDate() === Number(m[3]);
   }
 
   _normalizarTextoOuNull(value) {
@@ -41,7 +50,8 @@ class IntegracaoBancariaController {
       agencia: row.agencia,
       chave_pix: row.chave_pix,
       status_conexao: row.status_conexao,
-      ultimo_erro: row.ultimo_erro,
+      // B2.1.2: só mensagem local conhecida (registros antigos → genérica).
+      ultimo_erro: ultimoErroExibivel(row.ultimo_erro),
       ultima_verificacao_em: row.ultima_verificacao_em,
       ativo: row.ativo,
       // B2.1.1: operacional | bloqueada (interruptor global) | inativa.
@@ -71,7 +81,7 @@ class IntegracaoBancariaController {
       const situacao = await situacaoBancaria(req.id_condominio);
       return res.status(200).json({ data: rows.map((row) => this._serializar(row)), situacao });
     } catch (error) {
-      return res.status(500).json({ message: 'Falha ao listar integrações bancárias.', detail: mensagemSegura(error) });
+      return res.status(500).json({ message: 'Falha ao listar integrações bancárias.', codigo: codigoErroBancario(error) });
     }
   }
 
@@ -111,7 +121,7 @@ class IntegracaoBancariaController {
       });
 
       if (!teste.ok) {
-        return res.status(422).json({ message: 'Não foi possível validar a conexão com o Inter.', detail: teste.erro });
+        return res.status(422).json({ message: 'Não foi possível validar a conexão com o Inter.', detail: teste.erro, codigo: teste.codigo });
       }
 
       const clientSecretCifrado = credentialCipher.encrypt(clientSecret);
@@ -200,7 +210,7 @@ class IntegracaoBancariaController {
     } catch (error) {
       if (responderErroBancario(res, error)) return undefined; // B2.1: 503/409 neutros
       logSeguro('integracao-bancaria', error);
-      return res.status(500).json({ message: 'Falha ao conectar integração bancária.', detail: mensagemSegura(error) });
+      return res.status(500).json({ message: 'Falha ao conectar integração bancária.', codigo: codigoErroBancario(error) });
     }
   }
 
@@ -238,7 +248,7 @@ class IntegracaoBancariaController {
       });
 
       if (!teste.ok) {
-        return res.status(422).json({ message: 'Não foi possível validar a conexão com o Itaú.', detail: teste.erro });
+        return res.status(422).json({ message: 'Não foi possível validar a conexão com o Itaú.', detail: teste.erro, codigo: teste.codigo });
       }
 
       const clientSecretCifrado = credentialCipher.encrypt(clientSecret);
@@ -310,7 +320,7 @@ class IntegracaoBancariaController {
     } catch (error) {
       if (responderErroBancario(res, error)) return undefined; // B2.1: 503/409 neutros
       logSeguro('integracao-bancaria', error);
-      return res.status(500).json({ message: 'Falha ao conectar integração bancária.', detail: mensagemSegura(error) });
+      return res.status(500).json({ message: 'Falha ao conectar integração bancária.', codigo: codigoErroBancario(error) });
     }
   }
 
@@ -353,7 +363,7 @@ class IntegracaoBancariaController {
       });
 
       if (!teste.ok) {
-        return res.status(422).json({ message: 'Não foi possível validar a conexão com o Bradesco.', detail: teste.erro });
+        return res.status(422).json({ message: 'Não foi possível validar a conexão com o Bradesco.', detail: teste.erro, codigo: teste.codigo });
       }
 
       const clientSecretCifrado = credentialCipher.encrypt(clientSecret);
@@ -425,7 +435,7 @@ class IntegracaoBancariaController {
     } catch (error) {
       if (responderErroBancario(res, error)) return undefined; // B2.1: 503/409 neutros
       logSeguro('integracao-bancaria', error);
-      return res.status(500).json({ message: 'Falha ao conectar integração bancária.', detail: mensagemSegura(error) });
+      return res.status(500).json({ message: 'Falha ao conectar integração bancária.', codigo: codigoErroBancario(error) });
     }
   }
 
@@ -470,11 +480,11 @@ class IntegracaoBancariaController {
         }
       );
 
-      return res.status(200).json({ ok: teste.ok, erro: teste.ok ? undefined : teste.erro });
+      return res.status(200).json(teste.ok ? { ok: true } : { ok: false, erro: teste.erro, codigo: teste.codigo });
     } catch (error) {
       if (responderErroBancario(res, error)) return undefined; // B2.1: 503/409 neutros
       logSeguro('integracao-bancaria', error);
-      return res.status(500).json({ message: 'Falha ao testar integração bancária.', detail: mensagemSegura(error) });
+      return res.status(500).json({ message: 'Falha ao testar integração bancária.', codigo: codigoErroBancario(error) });
     }
   }
 
@@ -493,19 +503,21 @@ class IntegracaoBancariaController {
       // B2.1.1: cadastrada mas inativa → 409 (antes: 404), sem decifrar nada.
       if (credencial.ativo !== true) return responderErroBancario(res, new BankingIntegrationInactiveError()) && undefined;
 
+      // B2.1.2: formato não homologado → indisponível ANTES de chamar o banco.
+      normalizacao.exigirFormatoAceito(credencial.provider, 'saldo');
       const provider = bankingProviderRegistry.getProvider(credencial.provider);
-      const resultado = await provider.consultarSaldo(credencial);
+      const { bruto } = await provider.consultarSaldo(credencial);
+      const { saldo } = normalizacao.normalizarSaldo(credencial.provider, bruto);
 
       await registrarAuditoria({ req, acao: 'integracao_saldo_consultado', entidade: 'integracao_bancaria', entidadeId: credencial.id });
 
-      return res.status(200).json({
-        saldo: resultado.disponivel,
-        atualizado_em: resultado.atualizadoEm,
-      });
+      // Objeto novo: nunca a resposta do banco.
+      return res.status(200).json({ saldo, atualizado_em: new Date().toISOString() });
     } catch (error) {
       if (responderErroBancario(res, error)) return undefined; // B2.1: 503/409 neutros
       logSeguro('integracao-bancaria', error);
-      return res.status(502).json({ message: 'Falha ao consultar saldo bancário.', detail: mensagemSegura(error) });
+      if (error instanceof normalizacao.BankingDataUnavailableError) return res.status(502).json({ message: error.message, codigo: error.codigo });
+      return res.status(502).json({ message: 'Falha ao consultar saldo bancário.', codigo: codigoErroBancario(error) });
     }
   }
 
@@ -518,7 +530,10 @@ class IntegracaoBancariaController {
       const dataFim = this._normalizarTextoOuNull(req.query.dataFim);
 
       if (!dataInicio || !dataFim) {
-        return res.status(422).json({ message: 'dataInicio e dataFim são obrigatórios.' });
+        return res.status(422).json({ message: 'dataInicio e dataFim são obrigatórios.', codigo: 'EXTRATO_PERIODO_OBRIGATORIO' });
+      }
+      if (!this._dataValida(dataInicio) || !this._dataValida(dataFim) || dataInicio > dataFim) {
+        return res.status(422).json({ message: 'Período do extrato inválido (use AAAA-MM-DD, com início até o fim).', codigo: 'EXTRATO_PERIODO_INVALIDO' });
       }
 
       const [credencial] = await postgres.query(
@@ -531,8 +546,13 @@ class IntegracaoBancariaController {
       // B2.1.1: cadastrada mas inativa → 409 (antes: 404), sem decifrar nada.
       if (credencial.ativo !== true) return responderErroBancario(res, new BankingIntegrationInactiveError()) && undefined;
 
+      // B2.1.2: formato não homologado → indisponível ANTES de chamar o banco.
+      normalizacao.exigirFormatoAceito(credencial.provider, 'extrato');
       const provider = bankingProviderRegistry.getProvider(credencial.provider);
-      const transacoes = await provider.consultarExtrato(credencial, dataInicio, dataFim);
+      const { bruto, segredos } = await provider.consultarExtrato(credencial, dataInicio, dataFim);
+      const transacoes = normalizacao.normalizarExtrato(credencial.provider, bruto, {
+        segredos: normalizacao.segredosDaCredencial(credencial, segredos),
+      });
 
       await registrarAuditoria({
         req,
@@ -546,7 +566,8 @@ class IntegracaoBancariaController {
     } catch (error) {
       if (responderErroBancario(res, error)) return undefined; // B2.1: 503/409 neutros
       logSeguro('integracao-bancaria', error);
-      return res.status(502).json({ message: 'Falha ao consultar extrato bancário.', detail: mensagemSegura(error) });
+      if (error instanceof normalizacao.BankingDataUnavailableError) return res.status(502).json({ message: error.message, codigo: error.codigo });
+      return res.status(502).json({ message: 'Falha ao consultar extrato bancário.', codigo: codigoErroBancario(error) });
     }
   }
 
@@ -618,7 +639,7 @@ class IntegracaoBancariaController {
 
       return res.status(200).json({ data: this._serializar(linhaFinal) });
     } catch (error) {
-      return res.status(500).json({ message: 'Falha ao atualizar regras de cobrança.', detail: mensagemSegura(error) });
+      return res.status(500).json({ message: 'Falha ao atualizar regras de cobrança.', codigo: codigoErroBancario(error) });
     }
   }
 
@@ -647,7 +668,7 @@ class IntegracaoBancariaController {
 
       return res.status(200).json({ message: 'Integração desativada.' });
     } catch (error) {
-      return res.status(500).json({ message: 'Falha ao desativar integração bancária.', detail: mensagemSegura(error) });
+      return res.status(500).json({ message: 'Falha ao desativar integração bancária.', codigo: codigoErroBancario(error) });
     }
   }
 }

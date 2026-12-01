@@ -158,7 +158,8 @@ describe('camada final: clients HTTP/OAuth e decifragem', () => {
       .mockResolvedValueOnce(resposta({ access_token: 'token-ficticio', expires_in: 3600 }))
       .mockResolvedValueOnce(resposta({ disponivel: 123.45 }));
     const r = await registry.getProvider('inter').consultarSaldo(cred);
-    expect(r.disponivel).toBe(123.45);
+    // B2.1.2: o service devolve o bruto; o contrato público sai de normalizacaoBancaria.
+    expect(r.bruto.disponivel).toBe(123.45);
     expect(global.fetch).toHaveBeenCalledTimes(2);
     expect(String(global.fetch.mock.calls[0][0])).toMatch(/^https:\/\/cdpj-sandbox\.partners\.uatinter\.co\//);
   });
