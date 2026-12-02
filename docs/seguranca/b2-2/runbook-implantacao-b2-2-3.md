@@ -646,6 +646,64 @@ Executado pelo operador com `portao-final-somente-leitura.sql` (versionado nesta
 
 ---
 
+## Anexo E: migration em produção e portão do deploy do backend (02/12/2026)
+
+### E.1 Evidências da migration (informadas pelo operador)
+| Item | Resultado | Esperado | Situação |
+|---|---|---|---|
+| Execução do bloco `DO $up$` (linhas 85–249) | sucesso | NOTICE `B2.2 verificação: OK …` | conforme (texto do NOTICE e duração pendentes, E.2-1) |
+| Verificação estrutural avulsa | OK | NOTICE OK | conforme |
+| SequelizeMeta | reconciliado | NOTICE de registro ou de inexistência | conforme (tabela usada pendente, E.2-2) |
+| `pos-migration-somente-leitura.sql` | 10 indicadores true, incluindo `migracao_aprovada` | todos true | **conforme** |
+| Cobranças | 48 (7 emitidas, 11 com erro, 30 pagas) | 48 (7/11/30) | conforme |
+| Integração id 2 | inativa, `erro`, geração 1, resíduo preservado | idem | conforme |
+| CHECK `ck_fin_integracao_ativa_credenciais` | criado, `NOT VALID`, versão `b2.2.3` | idem | conforme |
+| Trigger `trg_fin_integracao_geracao` | habilitado (`O`) | `O` | conforme |
+
+Estado atual de produção: **schema B2.2.3 aplicado**, backend `95e7c7f` (compatível), interruptor bancário **desligado** e resíduo id 2 **preservado** (eliminação não autorizada).
+
+### E.2 Portão do deploy do backend (todos obrigatórios)
+| # | Item | Situação |
+|---|---|---|
+| 1 | Texto do NOTICE da migration e duração | pendente (operador) |
+| 2 | NOTICE do SequelizeMeta (tabela usada) | pendente (operador) |
+| 3 | Testes funcionais do backend atual (`95e7c7f`) sobre o schema novo: login; tela de integrações (listagem 200, situação `inativa`, sem campos novos, Conectar oculto); telas financeiras e boletos existentes | pendente (operador) |
+| 4 | Logs da Vercel por pelo menos 30 min depois da migration: nenhum erro com SQLSTATE `23514`, `23502` ou `42703` e nenhum 500 novo | pendente (operador) |
+| 5 | Vercel, sem exibir valores: `BANKING_INTEGRATIONS_ENABLED` ausente ou diferente de `true`; `INTEGRATION_ENCRYPTION_KEY` presente; nenhuma variável nova | pendente (operador) |
+| 6 | Vercel: Production Branch = `main`; id do deployment atual (`95e7c7f`) anotado para o rollback | pendente (operador) |
+| 7 | `git fetch origin` e `git log --oneline HEAD..origin/main` vazio (main remota não andou) | pendente (operador) |
+| 8 | Regressão local no HEAD da branch: **998 aprovados** (`npx jest`) e **303 aprovados** (`tests/pg`, PostgreSQL local), 0 falhas | **conforme** (executado em 02/12/2026 no commit `3d9093e`; o código é idêntico ao `6913bfe`) |
+| 9 | Autorização expressa para merge, push e deploy | pendente |
+
+### E.3 Publicação (depois do portão E.2)
+```bash
+git checkout main
+git merge --ff-only security/banking-b2-2
+git diff --quiet 6913bfe HEAD -- src scripts && echo "codigo = 6913bfe"
+git push origin main
+```
+Na Vercel: confirme o deployment de produção **Ready** no commit do HEAD publicado. Se a produção for publicada manualmente, use `vercel --prod` a partir desse commit.
+
+### E.4 Smoke pós-deploy (interruptor desligado)
+- [ ] Login e telas financeiras normais.
+- [ ] GET de integrações: 200 com `operacoes_bancarias_habilitadas: false`, `situacao` `inativa`, sem campos `credenciais_*` nem `access_token_*`; Conectar oculto.
+- [ ] Conectar (Inter, Itaú e Bradesco), testar, saldo e extrato: 503 `BANKING_DISABLED`.
+- [ ] `pos-migration-somente-leitura.sql`: continua `migracao_aprovada = true` (o deploy não altera dados).
+- [ ] Logs da Vercel por 30 minutos sem erros novos.
+- [ ] **Não** testar desativação (DELETE) em produção: ela elimina credenciais.
+
+### E.5 Rollback do deploy
+- Vercel → Deployments → deployment do **`95e7c7f`** → *Instant Rollback* / *Promote to Production*. É compatível com o schema B2.2.3 (testado).
+- Depois, alinhar o git com um `git revert` em `main`, **sem** force push.
+- **Nunca** voltar para deployments anteriores à B2.1.
+
+### E.6 Etapas seguintes (cada uma com autorização própria)
+1. Publicação do frontend F2.2 (`e328de9a`), depois do backend validado.
+2. Homologação integrada (etapa 10).
+3. Credenciais residuais, id 2 (etapa 9).
+
+---
+
 ## Registro da janela (preencher)
 | Etapa | Responsável | Início | Fim | Resultado | Evidência |
 |---|---|---|---|---|---|
@@ -653,8 +711,8 @@ Executado pelo operador com `portao-final-somente-leitura.sql` (versionado nesta
 | 2 Backup | | | | | |
 | 2B Snapshot | operador | 02/12 | 02/12 | conferido (45,27 MB, sem expiração) | console Neon |
 | 3–4 Pré-checagem e portão | operador | 02/12 11:24 | 02/12 11:57 | aprovado (Anexos C e D) | seção 10, G1–G5 |
-| 5 Migration | | | | | |
-| 6 Pós-migration | | | | | |
+| 5 Migration | operador | 02/12 | 02/12 | sucesso; verificação embutida OK | Anexo E.1 |
+| 6 Pós-migration | operador | 02/12 | 02/12 | `migracao_aprovada = true`; SequelizeMeta reconciliado | Anexo E.1 |
 | 7 Deploy | | | | | |
 | 9 Resíduos | | | | | |
 | 10 Homologação | | | | | |
