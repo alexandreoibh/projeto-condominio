@@ -1,16 +1,17 @@
 #!/usr/bin/env node
 'use strict';
 
-// B2.2 / B2.2.1 — procedimento para credenciais RESIDUAIS: integrações
-// desativadas ANTES da B2.2 (só ativo = false) que ainda guardam client_id,
-// segredo, certificado, chave privada ou token cifrados.
+// B2.2 / B2.2.1 / B2.2.2 — procedimento para credenciais RESIDUAIS: linhas NÃO
+// ativas (ativo false ou NULL) que ainda guardam client_id, segredo,
+// certificado, chave privada, token cifrado ou metadados sensíveis
+// (access_token_geracao, ultimo_erro de antes da B2.1.1).
 //
 // NÃO EXECUTAR EM PRODUÇÃO sem autorização explícita e janela combinada.
 // Pré-requisito: migration 20261202000001-b2-2-eliminacao-credenciais aplicada.
 //
-// Fluxo em DUAS etapas (B2.2.1): a eliminação atinge EXATAMENTE os ids e as
-// versões (credenciais_geracao) aprovados no inventário — nunca "o que houver
-// agora" e nunca só pela contagem.
+// Fluxo em DUAS etapas: a eliminação atinge EXATAMENTE os ids e as versões
+// (credenciais_geracao) aprovados no inventário — nunca "o que houver agora" e
+// nunca só pela contagem.
 //
 //   1) Inventário (padrão; não altera nada, nunca imprime valores):
 //        node scripts/seguranca/b2-2-credenciais-residuais.js --salvar-manifesto=residuos.json
@@ -20,9 +21,13 @@
 //        CONFIRMAR_ELIMINACAO=ELIMINAR-CREDENCIAIS-RESIDUAIS \
 //        node scripts/seguranca/b2-2-credenciais-residuais.js --eliminar \
 //             --manifesto=residuos.json --assinatura=<assinatura do passo 1> --alvo-confirmado=<host do banco>
-//      → trava as linhas, exige igualdade EXATA entre os resíduos atuais e o
-//        manifesto (ids e gerações; todas inativas), elimina e confere o
-//        RETURNING. Qualquer divergência → ROLLBACK integral.
+//      → lock_timeout 5 s e statement_timeout 30 s; LOCK TABLE em SHARE ROW
+//        EXCLUSIVE (bloqueia INSERT/UPDATE/DELETE concorrentes até o fim, as
+//        leituras seguem): nenhum resíduo novo, reativação ou mudança de
+//        geração aparece durante a transação. Igualdade EXATA entre resíduos e
+//        manifesto; UPDATE e RETURNING conferidos; auditoria (uma linha por
+//        integração, ator NULL) na MESMA transação. Qualquer divergência ou
+//        falha → ROLLBACK integral.
 //
 // Equivalente SQL para DBeaver: src/database/sql/20261202000002-b2-2-credenciais-residuais.sql
 // Remoção LÓGICA: backups/PITR/WAL continuam com os cifrados antigos (ver docs).
@@ -31,11 +36,12 @@ const crypto = require('crypto');
 const fs = require('fs');
 const { QueryTypes } = require('sequelize');
 const postgres = require('../../src/database/postgres');
-const { registrarAuditoria } = require('../../src/helpers/auditoria');
-const { SQL_SET_REVOGACAO, SQL_POSSUI_CREDENCIAIS, LOCK_TIMEOUT_PADRAO_MS } = require('../../src/integrations/shared/revogacaoCredenciais');
+const { SQL_SET_REVOGACAO, SQL_RESIDUO, LOCK_TIMEOUT_PADRAO_MS } = require('../../src/integrations/shared/revogacaoCredenciais');
 
 const FRASE_CONFIRMACAO = 'ELIMINAR-CREDENCIAIS-RESIDUAIS';
 const VERSAO_MANIFESTO = 'b2.2.1';
+const STATEMENT_TIMEOUT_PADRAO_MS = 30000;
+const ACAO_AUDITORIA = 'integracao_credenciais_residuais_eliminadas';
 
 const SQL_INVENTARIO = `
   SELECT id, id_condominio, provider, ambiente, credenciais_geracao::text AS geracao,
@@ -43,10 +49,11 @@ const SQL_INVENTARIO = `
          (client_secret_cifrado IS NOT NULL)  AS client_secret,
          (certificado_cifrado IS NOT NULL)    AS certificado,
          (chave_privada_cifrada IS NOT NULL)  AS chave_privada,
-         (access_token_cifrado IS NOT NULL OR access_token_expira_em IS NOT NULL) AS token,
+         (access_token_cifrado IS NOT NULL OR access_token_expira_em IS NOT NULL OR access_token_geracao IS NOT NULL) AS token,
+         (ultimo_erro IS NOT NULL)            AS ultimo_erro,
          updated_at
     FROM "condominio-bh".tb_fin_integracao_bancaria
-   WHERE ativo IS NOT TRUE AND ${SQL_POSSUI_CREDENCIAIS}
+   WHERE ${SQL_RESIDUO}
    ORDER BY id`;
 
 class ManifestoError extends Error {
@@ -54,7 +61,7 @@ class ManifestoError extends Error {
     super(mensagem);
     this.name = 'ManifestoError';
     this.codigo = codigo;
-    this.detalhes = detalhes; // só ids e contagens — nunca valores
+    this.detalhes = detalhes; // só ids, contagens e SQLSTATE — nunca valores
   }
 }
 
@@ -98,6 +105,8 @@ function _validarManifesto(manifesto, assinaturaInformada) {
   }
 }
 
+const _ms = (v, padrao) => (Number.isInteger(v) && v >= 50 && v <= 120000 ? v : padrao);
+
 /**
  * Elimina EXATAMENTE os itens do manifesto, numa única transação.
  * @param {object} p
@@ -107,40 +116,50 @@ function _validarManifesto(manifesto, assinaturaInformada) {
  * @param {string} p.alvoConfirmado deve ser igual a p.hostAtual
  * @param {string} p.hostAtual host da conexão em uso
  * @param {number} [p.lockTimeoutMs]
+ * @param {number} [p.statementTimeoutMs]
+ * @param {(transaction: object) => Promise<void>} [p._aposBloqueio] gancho SÓ para testes (concorrência)
  */
-async function eliminarResiduos({ manifesto, assinatura, confirmacao, alvoConfirmado, hostAtual, lockTimeoutMs = LOCK_TIMEOUT_PADRAO_MS } = {}) {
+async function eliminarResiduos({
+  manifesto, assinatura, confirmacao, alvoConfirmado, hostAtual,
+  lockTimeoutMs = LOCK_TIMEOUT_PADRAO_MS, statementTimeoutMs = STATEMENT_TIMEOUT_PADRAO_MS, _aposBloqueio = null
+} = {}) {
   if (confirmacao !== FRASE_CONFIRMACAO) throw new ManifestoError('SEM_CONFIRMACAO', 'Confirmação ausente: defina CONFIRMAR_ELIMINACAO com a frase exata.');
   if (!hostAtual || alvoConfirmado !== hostAtual) throw new ManifestoError('ALVO_NAO_CONFIRMADO', 'Alvo não confirmado: --alvo-confirmado deve ser igual ao host da conexão.');
   _validarManifesto(manifesto, assinatura);
 
   const esperado = new Map(_canonico(manifesto.itens).map(([id, g]) => [id, g]));
   const ids = [...esperado.keys()];
-  const ms = Number.isInteger(lockTimeoutMs) && lockTimeoutMs >= 50 && lockTimeoutMs <= 60000 ? lockTimeoutMs : LOCK_TIMEOUT_PADRAO_MS;
+  const marcaManifesto = `sha256:${manifesto.assinatura.slice(0, 16)}`;
 
   const transaction = await postgres.transaction();
   try {
-    await postgres.query(`SET LOCAL lock_timeout = '${ms}ms'`, { transaction });
-    // Trava os resíduos atuais E as linhas do manifesto (ainda que tenham mudado).
+    await postgres.query(`SET LOCAL lock_timeout = '${_ms(lockTimeoutMs, LOCK_TIMEOUT_PADRAO_MS)}ms'`, { transaction });
+    await postgres.query(`SET LOCAL statement_timeout = '${_ms(statementTimeoutMs, STATEMENT_TIMEOUT_PADRAO_MS)}ms'`, { transaction });
+    // Congela as escritas na tabela até o fim da transação (leituras seguem).
+    await postgres.query('LOCK TABLE "condominio-bh".tb_fin_integracao_bancaria IN SHARE ROW EXCLUSIVE MODE', { transaction });
+    if (typeof _aposBloqueio === 'function') await _aposBloqueio(transaction);
+
     const atuais = await postgres.query(
-      `SELECT id, ativo, credenciais_geracao::text AS geracao, ${SQL_POSSUI_CREDENCIAIS} AS possui
+      `SELECT id, ativo, credenciais_geracao::text AS geracao, (${SQL_RESIDUO}) AS residuo,
+              (client_id IS NOT NULL OR client_secret_cifrado IS NOT NULL OR certificado_cifrado IS NOT NULL
+               OR chave_privada_cifrada IS NOT NULL) AS tem_credencial
          FROM "condominio-bh".tb_fin_integracao_bancaria
-        WHERE (ativo IS NOT TRUE AND ${SQL_POSSUI_CREDENCIAIS}) OR id IN (:ids)
-        ORDER BY id
-        FOR UPDATE`,
+        WHERE (${SQL_RESIDUO}) OR id IN (:ids)
+        ORDER BY id`,
       { replacements: { ids }, type: QueryTypes.SELECT, transaction }
     );
 
     const porId = new Map(atuais.map((l) => [Number(l.id), l]));
-    const divergencias = { fora_do_manifesto: [], ausentes: [], geracao_alterada: [], reativadas: [], sem_credenciais: [] };
+    const divergencias = { fora_do_manifesto: [], ausentes: [], geracao_alterada: [], reativadas: [], sem_dados_sensiveis: [] };
     for (const l of atuais) {
-      if (l.ativo !== true && l.possui === true && !esperado.has(Number(l.id))) divergencias.fora_do_manifesto.push(Number(l.id));
+      if (l.residuo === true && !esperado.has(Number(l.id))) divergencias.fora_do_manifesto.push(Number(l.id));
     }
     for (const [id, geracao] of esperado) {
       const l = porId.get(id);
       if (!l) divergencias.ausentes.push(id);
-      else if (l.ativo !== false) divergencias.reativadas.push(id);
+      else if (l.ativo === true) divergencias.reativadas.push(id);
       else if (String(l.geracao) !== geracao) divergencias.geracao_alterada.push(id);
-      else if (l.possui !== true) divergencias.sem_credenciais.push(id);
+      else if (l.residuo !== true) divergencias.sem_dados_sensiveis.push(id);
     }
     if (Object.values(divergencias).some((v) => v.length)) {
       throw new ManifestoError('MANIFESTO_DIVERGENTE', 'Resíduos atuais divergem do manifesto aprovado; nada foi alterado.', divergencias);
@@ -149,15 +168,42 @@ async function eliminarResiduos({ manifesto, assinatura, confirmacao, alvoConfir
     const atualizadas = await postgres.query(
       `UPDATE "condominio-bh".tb_fin_integracao_bancaria
           SET ${SQL_SET_REVOGACAO}
-        WHERE id IN (:ids) AND ativo = false
+        WHERE id IN (:ids) AND (${SQL_RESIDUO})
         RETURNING id, credenciais_geracao::text AS geracao_nova`,
       { replacements: { ids, idUsuario: null }, type: QueryTypes.SELECT, transaction }
     );
+    // Geração nova esperada (imposta pelo trigger): +1 se a linha tinha
+    // credencial principal ou ativo NULL (ambos mudam); igual se só havia
+    // metadado sensível (token/ultimo_erro), que não define a geração.
+    const geracaoNova = (id) => {
+      const l = porId.get(id);
+      const muda = l.tem_credencial === true || l.ativo !== false;
+      return BigInt(esperado.get(id)) + (muda ? 1n : 0n);
+    };
     const devolvidos = atualizadas.map((l) => Number(l.id)).sort((a, b) => a - b);
     const conferem = devolvidos.length === ids.length && devolvidos.every((id, i) => id === ids[i])
-      && atualizadas.every((l) => BigInt(l.geracao_nova) === BigInt(esperado.get(Number(l.id))) + 1n);
+      && atualizadas.every((l) => BigInt(l.geracao_nova) === geracaoNova(Number(l.id)));
     if (!conferem) {
       throw new ManifestoError('RETORNO_DIVERGENTE', 'A eliminação não atingiu exatamente os itens do manifesto; nada foi alterado.', { esperados: ids, devolvidos });
+    }
+
+    // Auditoria NA MESMA transação: uma linha por integração; ator e IP NULL
+    // (procedimento manual — nenhum identificador de usuário é inventado).
+    const auditadas = await postgres.query(
+      `INSERT INTO "condominio-bh".tb_auditoria_seguranca
+         (id_usuario_ator, id_condominio, acao, entidade, entidade_id, detalhes, ip, created_at)
+       SELECT NULL, id_condominio, :acao, 'integracao_bancaria', id::text,
+              json_build_object('provider', provider, 'ambiente', ambiente,
+                                'geracao_eliminada', CAST(:mapa AS jsonb) ->> id::text,
+                                'manifesto', :marca, 'origem', 'procedimento_residuos')::text,
+              NULL, NOW()
+         FROM "condominio-bh".tb_fin_integracao_bancaria
+        WHERE id IN (:ids)
+       RETURNING entidade_id`,
+      { replacements: { ids, acao: ACAO_AUDITORIA, marca: marcaManifesto, mapa: JSON.stringify(Object.fromEntries(esperado)) }, type: QueryTypes.SELECT, transaction }
+    );
+    if (auditadas.length !== ids.length) {
+      throw new ManifestoError('AUDITORIA_DIVERGENTE', 'Auditoria não registrou todas as integrações; nada foi alterado.', { esperados: ids.length, auditadas: auditadas.length });
     }
 
     await transaction.commit();
@@ -165,14 +211,9 @@ async function eliminarResiduos({ manifesto, assinatura, confirmacao, alvoConfir
     if (!transaction.finished) await transaction.rollback().catch(() => {});
     if (error instanceof ManifestoError) throw error;
     const sqlstate = (error && (error.parent || error.original || error).code) || null;
-    throw new ManifestoError(sqlstate === '55P03' ? 'LINHAS_EM_USO' : 'FALHA_SQL', 'Falha na eliminação; nada foi alterado.', { sqlstate });
+    const codigo = sqlstate === '55P03' ? 'TABELA_EM_USO' : sqlstate === '57014' ? 'TEMPO_ESGOTADO' : 'FALHA_SQL';
+    throw new ManifestoError(codigo, 'Falha na eliminação; nada foi alterado.', { sqlstate });
   }
-
-  await registrarAuditoria({
-    acao: 'integracao_credenciais_residuais_eliminadas',
-    entidade: 'integracao_bancaria',
-    detalhes: { total: ids.length, ids, assinatura_manifesto: manifesto.assinatura.slice(0, 16) }
-  });
   return { eliminadas: ids };
 }
 
@@ -216,4 +257,7 @@ if (require.main === module) {
   main().then((codigo) => { process.exitCode = codigo; });
 }
 
-module.exports = { inventariar, eliminarResiduos, assinar, main, ManifestoError, FRASE_CONFIRMACAO, VERSAO_MANIFESTO, SQL_INVENTARIO };
+module.exports = {
+  inventariar, eliminarResiduos, assinar, main, ManifestoError,
+  FRASE_CONFIRMACAO, VERSAO_MANIFESTO, SQL_INVENTARIO, ACAO_AUDITORIA, STATEMENT_TIMEOUT_PADRAO_MS
+};

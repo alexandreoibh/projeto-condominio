@@ -38,10 +38,18 @@ const SQL_SET_REVOGACAO = `ativo = false,
               credenciais_eliminadas_por = :idUsuario,
               updated_at = NOW()`;
 
-// Linha que ainda guarda algum dado de autenticação.
-const SQL_POSSUI_CREDENCIAIS = `(client_id IS NOT NULL OR client_secret_cifrado IS NOT NULL OR certificado_cifrado IS NOT NULL
-               OR chave_privada_cifrada IS NOT NULL OR access_token_cifrado IS NOT NULL
-               OR access_token_expira_em IS NOT NULL)`;
+// B2.2.2: linha que ainda guarda algum dado de autenticação OU metadado
+// sensível (geração do token; ultimo_erro de linhas anteriores à B2.1.1 pode
+// conter texto bruto do banco). Mesmo texto do predicado /*RESIDUO*/ de
+// src/database/sql/20261202000002-b2-2-credenciais-residuais.sql (conferido em teste).
+const SQL_POSSUI_DADOS_SENSIVEIS = `(client_id IS NOT NULL OR client_secret_cifrado IS NOT NULL OR certificado_cifrado IS NOT NULL
+        OR chave_privada_cifrada IS NOT NULL OR access_token_cifrado IS NOT NULL OR access_token_expira_em IS NOT NULL
+        OR access_token_geracao IS NOT NULL OR ultimo_erro IS NOT NULL)`;
+
+// Resíduo: linha NÃO ativa (inclui ativo NULL) com dado sensível. Predicado
+// único para inventário, manifesto, comparação e UPDATE.
+const SQL_RESIDUO = `ativo IS NOT TRUE
+   AND ${SQL_POSSUI_DADOS_SENSIVEIS}`;
 
 const ERROS = Object.freeze({
   EM_ANDAMENTO: { status: 409, codigo: 'BANKING_OPERACAO_EM_ANDAMENTO', message: 'Há uma operação em andamento nesta integração. Tente novamente em instantes.' },
@@ -106,7 +114,7 @@ async function revogarIntegracao({ id, idCondominio, idUsuario = null, lockTimeo
     await postgres.query(`SET LOCAL lock_timeout = '${_lockTimeoutMs(lockTimeoutMs)}ms'`, { transaction });
 
     const [linha] = await postgres.query(
-      `SELECT id, provider, ativo, ${SQL_POSSUI_CREDENCIAIS} AS possui_credenciais
+      `SELECT id, provider, ativo, ${SQL_POSSUI_DADOS_SENSIVEIS} AS possui_credenciais
          FROM "condominio-bh".tb_fin_integracao_bancaria
         WHERE id = :id AND id_condominio = :idCondominio
         FOR UPDATE`,
@@ -161,5 +169,5 @@ function invalidarCachesLocais(idIntegracao) {
 
 module.exports = {
   revogarIntegracao, invalidarCachesLocais, RevogacaoError, ERROS, LOCK_TIMEOUT_PADRAO_MS,
-  SQL_SET_REVOGACAO, SQL_POSSUI_CREDENCIAIS, _idUsuario
+  SQL_SET_REVOGACAO, SQL_POSSUI_DADOS_SENSIVEIS, SQL_RESIDUO, _idUsuario
 };

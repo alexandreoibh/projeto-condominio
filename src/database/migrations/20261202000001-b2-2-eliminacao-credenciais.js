@@ -5,11 +5,13 @@
 // EQUIVALENTE ao SQL manual por construção: o UP executa exatamente o bloco
 // entre "BEGIN;" e "COMMIT;" da seção 2 de
 // src/database/sql/20261202000001-b2-2-eliminacao-credenciais.sql (o mesmo
-// arquivo usado na execução controlada pelo DBeaver). Um único comando de
-// múltiplas instruções = uma transação no PostgreSQL.
+// arquivo usado na execução controlada pelo DBeaver) seguido do bloco
+// [BLOCO:verificacao] da seção 3. Um único comando de múltiplas instruções =
+// uma transação no PostgreSQL: se a verificação falhar, nada é aplicado.
 //
-// Idempotente; também atualiza um schema que tenha recebido a versão da B2.2
-// (cd5406a): o CHECK é recriado quando o marcador de versão não é 'b2.2.1'.
+// Idempotente; atualiza schemas das versões anteriores (cd5406a, 32fad49).
+// B2.2.2: confere a definição REAL de colunas, CHECK e trigger (não só a
+// existência ou o comentário de versão).
 // Não altera nem apaga dados. Rodar ANTES do deploy do código B2.2.
 //
 // DOWN deliberadamente NÃO destrutivo (B2.2.1): o schema novo é compatível com
@@ -54,7 +56,8 @@ END $$;`;
 /** @type {import('sequelize-cli').Migration} */
 module.exports = {
   async up(queryInterface) {
-    await queryInterface.sequelize.query(montarSqlUp());
+    await queryInterface.sequelize.query(`${montarSqlUp()}
+${blocoComentado('verificacao')}`);
   },
 
   async down(queryInterface) {

@@ -12,7 +12,7 @@ const request = require('supertest');
 const app = require('../src/app');
 const fakeDb = require('./helpers/fakeDb');
 const { simularReleitura, RE_PERSISTE_TOKEN } = require('./helpers/bankingReleitura');
-const { CASOS, linhaDoCaso } = require('./helpers/matrizCredenciais');
+const { CASOS, linhaDoCaso, ATIVOS, esperadoCheck } = require('./helpers/matrizCredenciais');
 const { sessao, PERFIL } = require('./helpers/tokens');
 const credentialCipher = require('../src/integrations/shared/credentialCipher');
 const bankingGuard = require('../src/integrations/shared/bankingGuard');
@@ -61,6 +61,16 @@ describe('regra de credenciais completas (mesma matriz do CHECK)', () => {
 
   test('espaço não-POSIX (NBSP) conta como conteúdo, como no [:space:] do PostgreSQL', () => {
     expect(bankingGuard.credenciaisCompletas({ provider: 'itau', client_id: String.fromCharCode(160), client_secret_cifrado: 's' })).toBe(true);
+  });
+
+  // B2.2.2: réplica do CHECK inteiro (ativo true/false/NULL).
+  test.each(CASOS.flatMap((caso) => ATIVOS.map((ativo) => [caso[0], ativo, caso])))('CHECK inteiro: %s, ativo=%p', (_d, ativo, caso) => {
+    expect(bankingGuard.linhaAceitaPeloCheck({ ...linhaDoCaso(caso), ativo })).toBe(esperadoCheck(caso, ativo));
+  });
+
+  test('ativo não booleano (undefined, "true", 1) nunca é aceito pelo CHECK em JS', () => {
+    const l = linhaDoCaso(CASOS[0]);
+    for (const ativo of [undefined, 'true', 1]) expect(bankingGuard.linhaAceitaPeloCheck({ ...l, ativo })).toBe(false);
   });
 
   test('não-objeto ou nulo nunca é completo', () => {

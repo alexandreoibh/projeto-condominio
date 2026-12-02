@@ -557,3 +557,100 @@ O `down` **não destrói nada**: mantém o histórico de eliminação, o CHECK, 
   - os limites físicos (backups, PITR, WAL);
   - a revogação no portal de cada banco;
   - a chamada já em andamento, que termina.
+
+# B2.2.2 — Revisão complementar sobre a B2.2.1
+
+A migration `20261202000001` foi alterada no próprio arquivo de novo (nunca foi aplicada). Ela continua idempotente e atualiza schemas das versões `cd5406a` e `32fad49`, testado com os blocos UP antigos salvos em `tests/pg/fixtures/`. **Esta seção substitui o que houver de diferente nas seções B2.2 e B2.2.1.**
+
+## CHECK `ck_fin_integracao_ativa_credenciais` (versão `b2.2.2`)
+```
+ativo IS NOT NULL
+AND (ativo = false
+     OR COALESCE(
+          provider IN ('inter', 'itau', 'bradesco')
+          AND client_id ~ '[^[:space:]]' AND client_secret_cifrado ~ '[^[:space:]]'
+          AND CASE WHEN provider = 'itau'
+                   THEN (certificado_cifrado IS NULL AND chave_privada_cifrada IS NULL)
+                        OR (certificado_cifrado ~ '[^[:space:]]' AND chave_privada_cifrada ~ '[^[:space:]]')
+                   ELSE certificado_cifrado ~ '[^[:space:]]' AND chave_privada_cifrada ~ '[^[:space:]]'
+              END,
+        false))
+```
+- **`ativo` NULL é sempre recusado.** Na B2.2.1, uma linha com `ativo` NULL e credenciais completas passava.
+- **Linha ativa com `provider` NULL, desconhecido ou com grafia diferente** (ex.: `'Inter'`) **é recusada.** Na B2.2.1, passava se tivesse certificado e chave.
+- A expressão nunca resulta em NULL.
+- **JS:**
+  - `bankingGuard.credenciaisCompletas` exige provider conhecido;
+  - `bankingGuard.linhaAceitaPeloCheck` replica o CHECK inteiro;
+  - a matriz (25 casos × ativo true/false/NULL) roda contra o JS, contra a expressão SQL e contra INSERT real.
+- **Texto da regra:** aparece em 3 lugares (pré-checagem, UP e verificação) com texto idêntico, conferido em teste. No UP fica numa variável usada por `EXECUTE format(...)`.
+
+## Trigger `trg_fin_integracao_geracao` (BEFORE INSERT OR UPDATE)
+- **INSERT:** geração 1 e token NULL (expiração e geração do token também NULL), ignorando o que vier no comando.
+- **UPDATE:** a geração é imposta. Soma 1 e zera o token quando mudam credenciais, `ativo`, **`provider` ou `ambiente`** (estes dois são novos).
+- Mudar só metadados (multa, status, `ultimo_erro`) não altera a geração.
+
+## Verificação da definição real (não do nome ou do comentário)
+- **Colunas:** a migration confere tipo, nulidade e default de cada coluna, inclusive das que já existiam. Se divergir, **aborta e nada é aplicado** (nem o DROP NOT NULL).
+- **CHECK:** compara o `pg_get_constraintdef` real com o de referência, obtido aplicando a mesma regra numa tabela temporária `LIKE` a real, ignorando o sufixo NOT VALID.
+  - Diferente ou ausente: DROP e ADD na mesma transação.
+  - Igual e já validado: mantido validado.
+  - Um comentário de versão forjado não engana a verificação.
+- **Trigger e função:** são sempre recriados.
+- **Bloco `[BLOCO:verificacao]`** (seção 3 do SQL), executado também ao fim da migration, na mesma transação:
+  - confere colunas, CHECK, trigger (habilitado, `BEFORE INSERT OR UPDATE`, único na tabela usando a função) e o corpo da função;
+  - tudo qualificado por `"condominio-bh".tb_fin_integracao_bancaria`, `regclass` e `regnamespace`;
+  - em qualquer divergência, `RAISE EXCEPTION`.
+  - Um segundo trigger alheio usando a mesma função faz a migration abortar, sem remover nada que não seja dela.
+
+## Resíduos
+- **Predicado único** (`SQL_RESIDUO` no código e os marcadores RESIDUO no SQL, idênticos e conferidos em teste), usado no inventário, no manifesto, nas comparações, no UPDATE e na verificação:
+  - `ativo IS NOT TRUE` (inclui `ativo` NULL);
+  - qualquer um destes preenchidos: `client_id`, segredo, certificado, chave, `access_token_cifrado`, `access_token_expira_em`, `access_token_geracao` ou `ultimo_erro` (linhas anteriores à B2.1.1 podem ter texto bruto do banco).
+- A revogação pela API usa o mesmo conjunto (`SQL_POSSUI_DADOS_SENSIVEIS`); uma linha inativa só com metadado também é limpa.
+- **Transação de eliminação** (script e DBeaver):
+  1. `lock_timeout` 5 s e `statement_timeout` 30 s;
+  2. **`LOCK TABLE ... IN SHARE ROW EXCLUSIVE MODE`**: INSERT, UPDATE e DELETE concorrentes esperam até o fim e as leituras seguem. Nenhum resíduo novo, reativação ou mudança de geração aparece entre a comparação e o UPDATE;
+  3. igualdade exata com o manifesto;
+  4. UPDATE e `RETURNING` conferidos. A geração nova é +1 se a linha tinha credencial principal e igual se só tinha metadado, porque o trigger só incrementa quando a credencial ou `ativo` mudam;
+  5. **auditoria na mesma transação:** uma linha por integração em `tb_auditoria_seguranca`, com ator e IP NULL (nenhum usuário inventado) e `detalhes = { provider, ambiente, geracao_eliminada, manifesto, origem }`. Se a auditoria falhar, a transação toda volta.
+- **Impacto:** durante a eliminação (milissegundos), gravações na tabela (conectar, persistir token) esperam. Executar em janela combinada.
+
+## Compatibilidade com o backend 95e7c7f (testada com os SQLs dele)
+- INSERT do conectar: geração 1, sem token.
+- Desativação (`ativo = false`): geração +1 e token zerado.
+- Reconexão: geração +1.
+- Gravação de token sem geração: aceita pelo banco e ignorada pelo código novo.
+
+Registros financeiros (cobranças, receitas, webhooks) ficam idênticos em todos os cenários.
+
+## Testes da B2.2.2
+- **`tests/pg/bankingRevogacaoCredenciais.pg.test.js`: 163 testes.**
+  - Textos únicos (regra, resíduo, migration × SQL).
+  - Migration:
+    - do zero, rodando duas vezes;
+    - 5 colunas pré-existentes erradas, todas abortam;
+    - atualização a partir do `cd5406a` e do `32fad49`;
+    - CHECK forjado;
+    - CHECK validado mantido;
+    - trigger desabilitado, só UPDATE ou removido; função adulterada; trigger extra;
+    - `down`, 95e7c7f e `SequelizeMeta`.
+  - CHECK: 75 combinações SQL = JS, INSERT real, nunca NULL.
+  - Trigger: INSERT, credencial, ativo, provider, ambiente, campos não sensíveis e geração manual.
+  - Concorrência de token: inclui mudança de ambiente durante o OAuth.
+  - Revogação: inclui só-metadado e provider desconhecido.
+  - Resíduos:
+    - só-metadado;
+    - auditoria transacional, e sem a tabela de auditoria há rollback;
+    - divergências;
+    - INSERT concorrente bloqueado pelo lock (55P03) e aceito depois do COMMIT, fora da eliminação;
+    - escrita pendente → `TABELA_EM_USO`;
+    - `statement_timeout` → `TEMPO_ESGOTADO`;
+    - bloco do DBeaver com os mesmos cenários, incluindo o lock_timeout.
+- **`tests/bankingGeracaoCredenciais.test.js`:** matriz com `ativo` e `linhaAceitaPeloCheck`.
+
+## Riscos residuais
+- O lock de tabela da eliminação de resíduos pausa as gravações por um instante (operação manual, em janela).
+- A auditoria da revogação pela API continua best-effort; a dos resíduos agora é transacional.
+- O CHECK continua `NOT VALID` até o VALIDATE manual.
+- Continuam valendo: limites físicos (backups, PITR, WAL), revogação no portal de cada banco e o código anterior durante a transição.

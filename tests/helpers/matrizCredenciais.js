@@ -37,11 +37,19 @@ const CASOS = [
   ['itau par só espaços', 'itau', { certificado_cifrado: '  ', chave_privada_cifrada: TAB }, false],
   ['itau client_id NULL', 'itau', { ...SEM_PAR, client_id: null }, false],
   ['itau segredo vazio', 'itau', { ...SEM_PAR, client_secret_cifrado: '' }, false],
-  ['provider NULL completo', null, {}, true],
+  // B2.2.2: provider NULL ou desconhecido nunca é aceito numa linha ativa.
+  ['provider NULL completo', null, {}, false],
   ['provider NULL sem par (não herda a exceção do Itaú)', null, SEM_PAR, false],
-  ['provider desconhecido sem par', 'outro', SEM_PAR, false]
+  ['provider desconhecido completo', 'outro', {}, false],
+  ['provider desconhecido sem par', 'outro', SEM_PAR, false],
+  ['provider com maiúsculas (não é o mesmo valor)', 'Inter', {}, false]
 ];
+
+// Esperado do CHECK inteiro para cada valor de ativo: inativa sempre aceita;
+// ativo NULL sempre recusado; ativa segue a regra de credenciais.
+const esperadoCheck = (caso, ativo) => (ativo === true ? caso[3] : ativo === false);
+const ATIVOS = [true, false, null];
 
 const linhaDoCaso = ([, provider, extra]) => ({ provider, ...OK, ...extra });
 
-module.exports = { CASOS, linhaDoCaso, OK };
+module.exports = { CASOS, linhaDoCaso, OK, ATIVOS, esperadoCheck };

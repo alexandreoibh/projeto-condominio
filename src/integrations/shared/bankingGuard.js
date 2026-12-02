@@ -50,20 +50,24 @@ function exigirIntegracaoAtiva(credencial) {
   }
 }
 
-// B2.2 / B2.2.1: credenciais completas — MESMA regra do CHECK
+// B2.2 / B2.2.1 / B2.2.2: credenciais completas — MESMA regra do CHECK
 // ck_fin_integracao_ativa_credenciais (migration 20261202000001, versão
-// 'b2.2.1'): valor presente com ao menos um caractere fora de [:space:] do
+// 'b2.2.2'): provider conhecido (inter, itau, bradesco); valor presente com
+// ao menos um caractere fora de [:space:] do
 // POSIX (espaço, \t, \n, \r, \f, \v) — vazio ou só espaços não conta. Itaú:
-// certificado e chave opcionais, mas em PAR. Provider ausente/desconhecido
-// exige certificado e chave. Integração revogada ou incompleta nunca opera.
+// certificado e chave opcionais, mas em PAR. Provider ausente ou desconhecido
+// nunca é completo. Integração revogada ou incompleta nunca opera.
 const COM_CONTEUDO = /[^ \t\n\r\f\v]/;
 
 function _temConteudo(v) {
   return v !== null && v !== undefined && COM_CONTEUDO.test(String(v));
 }
 
+const PROVIDERS_CONHECIDOS = new Set(['inter', 'itau', 'bradesco']);
+
 function credenciaisCompletas(linha) {
   if (!linha || typeof linha !== 'object') return false;
+  if (!PROVIDERS_CONHECIDOS.has(linha.provider)) return false;
   if (!_temConteudo(linha.client_id) || !_temConteudo(linha.client_secret_cifrado)) return false;
   const temCert = _temConteudo(linha.certificado_cifrado);
   const temChave = _temConteudo(linha.chave_privada_cifrada);
@@ -73,6 +77,15 @@ function credenciaisCompletas(linha) {
     return semNenhum || (temCert && temChave);
   }
   return temCert && temChave;
+}
+
+/**
+ * Réplica do CHECK inteiro: ativo nunca NULL; inativa sempre aceita; ativa só
+ * com credenciais completas. (Usada para conferir a paridade JS × SQL.)
+ */
+function linhaAceitaPeloCheck(linha) {
+  if (!linha || typeof linha !== 'object' || typeof linha.ativo !== 'boolean') return false;
+  return linha.ativo === false || credenciaisCompletas(linha);
 }
 
 function exigirCredenciaisCompletas(linha) {
@@ -108,7 +121,9 @@ module.exports = {
   exigirHabilitado,
   exigirIntegracaoAtiva,
   credenciaisCompletas,
+  linhaAceitaPeloCheck,
   exigirCredenciaisCompletas,
+  PROVIDERS_CONHECIDOS,
   ehErroBancarioDeBloqueio,
   responderErroBancario,
   bloquearSeDesabilitado
