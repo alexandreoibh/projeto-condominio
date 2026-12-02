@@ -603,6 +603,38 @@ Conferências do operador:
 
 **SIGA** somente com os itens 1 a 3 conforme, as duas conferências feitas e a **autorização final expressa** para alterar produção.
 
+### Resultado do portão final (02/12/2026, 11:57): APROVADO
+Executado pelo operador com `portao-final-somente-leitura.sql` (versionado nesta pasta), em conexão somente leitura.
+
+| Item | Resultado | Esperado |
+|---|---|---|
+| G1 (seção 10) | true, true, true, true, true, true, 0, 0, 0, 0, 0, 0, 0, 0, 1 | idem |
+| G2 (seção 7.2) | resíduo id 2, Inter sandbox, inativo, `erro`; inalterado (confirmado em G5) | id 2, `updated_at` 2026-11-25 11:47:54-03 |
+| G3 / G4 | 0 / 0 linhas | 0 / 0 |
+| G5 | 9 indicadores true, incluindo `portao_aprovado` | todos true |
+| Execução | 11 comandos, 0 registros alterados | somente leitura |
+| SHA-256 da migration | OK (`2534097e…d61004684`); linhas 85 e 249 conferidas | idem |
+| Snapshot | `emorador-pre-b223-20261202` conferido antes (45,27 MB, sem expiração); rever no console imediatamente antes da execução | disponível |
+
+**Pendências indispensáveis para a migration:** nenhuma técnica. Falta só a **autorização final expressa** para alterar produção. Se passar mais de 15 minutos entre o portão e a execução, rode de novo só a G5.
+
+### Execução definitiva e conferências (depois da autorização)
+1. Migration: etapa 5 (seleção das linhas 85–249, Ctrl+Enter, conexão gravável, Auto-commit).
+   - Esperado: NOTICE `B2.2 verificação: OK …`.
+   - Um NOTICE `schema "pg_temp" does not exist, skipping` antes dele é benigno.
+2. Verificação estrutural avulsa, extraída sem edição manual (Git Bash, na pasta dos arquivos extraídos):
+   ```bash
+   sed -n '259,370p' 20261202000001-b2-2-eliminacao-credenciais.sql | sed 's/^-- \{0,1\}//' > verificacao-pos-migration.sql
+   ```
+   Abrir na conexão **gravável** (usa tabela temporária de sessão), Ctrl+A e Ctrl+Enter. Esperado: NOTICE OK.
+3. Conferência de dados: `pos-migration-somente-leitura.sql` (conexão somente leitura, Alt+X). Esperado: **`migracao_aprovada = true`**. Antes da migration essa consulta falha, porque as colunas ainda não existem.
+4. SequelizeMeta:
+   ```bash
+   sed -n '409,421p' 20261202000001-b2-2-eliminacao-credenciais.sql | sed 's/^-- \{0,1\}//' > sequelizemeta.sql
+   ```
+   Conexão gravável, Ctrl+A e Ctrl+Enter; anotar o NOTICE.
+5. Smoke do backend `95e7c7f` e logs da Vercel por 15 a 30 minutos (23514, 23502, 42703).
+
 ### Recuperação em caso de falha
 | Situação | Ação |
 |---|---|
@@ -619,8 +651,8 @@ Conferências do operador:
 |---|---|---|---|---|---|
 | 1 Repositório | | | | | |
 | 2 Backup | | | | | |
-| 2B Snapshot | | | | | |
-| 3–4 Pré-checagem | | | | | |
+| 2B Snapshot | operador | 02/12 | 02/12 | conferido (45,27 MB, sem expiração) | console Neon |
+| 3–4 Pré-checagem e portão | operador | 02/12 11:24 | 02/12 11:57 | aprovado (Anexos C e D) | seção 10, G1–G5 |
 | 5 Migration | | | | | |
 | 6 Pós-migration | | | | | |
 | 7 Deploy | | | | | |

@@ -24,8 +24,18 @@ const PROIBIDOS = [
 describe('docs/seguranca/b2-2 sem dados locais ou sensíveis', () => {
   test('a pasta contém a pré-checagem, o contrato e o runbook', () => {
     expect(ARQUIVOS).toEqual(expect.arrayContaining([
-      'precheck-producao-somente-leitura.sql', 'contrato-api-bancaria-b2-2-3.md', 'runbook-implantacao-b2-2-3.md'
+      'precheck-producao-somente-leitura.sql', 'contrato-api-bancaria-b2-2-3.md', 'runbook-implantacao-b2-2-3.md',
+      'portao-final-somente-leitura.sql', 'pos-migration-somente-leitura.sql'
     ]));
+  });
+
+  test.each(['portao-final-somente-leitura.sql', 'pos-migration-somente-leitura.sql'])('%s é somente leitura e termina em ROLLBACK', (arquivo) => {
+    const sql = fs.readFileSync(path.join(PASTA, arquivo), 'utf8')
+      .split('\n').filter((l) => !/^\s*--/.test(l)).join('\n')
+      .replace(/'[^']*'/g, "''");
+    expect(sql).toMatch(/^\s*BEGIN;\s*SET TRANSACTION READ ONLY;/);
+    expect(sql.trim()).toMatch(/ROLLBACK;$/);
+    expect(sql).not.toMatch(/\b(INSERT|UPDATE|DELETE|TRUNCATE|ALTER|DROP|CREATE|GRANT|REVOKE|COMMIT|LOCK)\b/i);
   });
 
   test.each(ARQUIVOS)('%s', (arquivo) => {
