@@ -651,9 +651,23 @@ Executado pelo operador com `portao-final-somente-leitura.sql` (versionado nesta
 ### E.1 Evidências da migration (informadas pelo operador)
 | Item | Resultado | Esperado | Situação |
 |---|---|---|---|
-| Execução do bloco `DO $up$` (linhas 85–249) | sucesso | NOTICE `B2.2 verificação: OK …` | conforme (texto do NOTICE e duração pendentes, E.2-1) |
+| Execução do bloco `DO $up$` (linhas 85–249) | sucesso; NOTICE `B2.2 verificação: OK (colunas, CHECK, função e trigger conferem).` | NOTICE `B2.2 verificação: OK …` | **conforme** (duração exata pendente, E.2-1) |
 | Verificação estrutural avulsa | OK | NOTICE OK | conforme |
-| SequelizeMeta | reconciliado | NOTICE de registro ou de inexistência | conforme (tabela usada pendente, E.2-2) |
+| SequelizeMeta | NOTICE `SequelizeMeta reconciliado em "SequelizeMeta"` | NOTICE de registro ou de inexistência | **conforme** (schema pendente, E.2-2) |
+
+Nota sobre o schema da SequelizeMeta: `sequelizemeta.sql` resolve
+`COALESCE(to_regclass('public."SequelizeMeta"'), to_regclass('"condominio-bh"."SequelizeMeta"'))`
+e o `regclass` só sai sem schema quando a tabela está num schema do `search_path`. A mensagem indica,
+**muito provavelmente**, `public."SequelizeMeta"`, mas isso não é prova. Para confirmar (somente leitura):
+
+```sql
+SELECT to_regclass('public."SequelizeMeta"') IS NOT NULL          AS em_public,
+       to_regclass('"condominio-bh"."SequelizeMeta"') IS NOT NULL AS em_condominio_bh,
+       current_setting('search_path')                             AS search_path;
+```
+
+Duração exata da migration: DBeaver → aba *Statistics* / *Execution log* da execução (ou
+*Window → Query Manager*), sem reexecutar nada.
 | `pos-migration-somente-leitura.sql` | 10 indicadores true, incluindo `migracao_aprovada` | todos true | **conforme** |
 | Cobranças | 48 (7 emitidas, 11 com erro, 30 pagas) | 48 (7/11/30) | conforme |
 | Integração id 2 | inativa, `erro`, geração 1, resíduo preservado | idem | conforme |
@@ -665,15 +679,23 @@ Estado atual de produção: **schema B2.2.3 aplicado**, backend `95e7c7f` (compa
 ### E.2 Portão do deploy do backend (todos obrigatórios)
 | # | Item | Situação |
 |---|---|---|
-| 1 | Texto do NOTICE da migration e duração | pendente (operador) |
-| 2 | NOTICE do SequelizeMeta (tabela usada) | pendente (operador) |
+| 1 | Texto do NOTICE da migration e duração | NOTICE **conforme**; duração exata pendente (operador) |
+| 2 | NOTICE do SequelizeMeta (tabela usada) | NOTICE registrado (`"SequelizeMeta"`); schema pendente (operador, consulta em E.1) |
 | 3 | Testes funcionais do backend atual (`95e7c7f`) sobre o schema novo: login; tela de integrações (listagem 200, situação `inativa`, sem campos novos, Conectar oculto); telas financeiras e boletos existentes | pendente (operador) |
 | 4 | Logs da Vercel por pelo menos 30 min depois da migration: nenhum erro com SQLSTATE `23514`, `23502` ou `42703` e nenhum 500 novo | pendente (operador) |
 | 5 | Vercel, sem exibir valores: `BANKING_INTEGRATIONS_ENABLED` ausente ou diferente de `true`; `INTEGRATION_ENCRYPTION_KEY` presente; nenhuma variável nova | pendente (operador) |
 | 6 | Vercel: Production Branch = `main`; id do deployment atual (`95e7c7f`) anotado para o rollback | pendente (operador) |
-| 7 | `git fetch origin` e `git log --oneline HEAD..origin/main` vazio (main remota não andou) | pendente (operador) |
-| 8 | Regressão local no HEAD da branch: **998 aprovados** (`npx jest`) e **303 aprovados** (`tests/pg`, PostgreSQL local), 0 falhas | **conforme** (executado em 02/12/2026 no commit `3d9093e`; o código é idêntico ao `6913bfe`) |
+| 7 | `git fetch origin` e `git log --oneline HEAD..origin/main` vazio (main remota não andou) | **conforme** em 02/12/2026 14:40: `origin/main` = `main` = `95e7c7f`, ancestral do HEAD (fast-forward possível). **Repetir imediatamente antes do E.3.** |
+| 8 | Regressão local no HEAD da branch: **998 aprovados** (`npx jest`) e **303 aprovados** (`tests/pg`, PostgreSQL local), 0 falhas | **conforme** (executado em 02/12/2026 no `3d9093e` e reexecutado no `4cefbcf` depois da recuperação abaixo; o código é idêntico ao `6913bfe`) |
 | 9 | Autorização expressa para merge, push e deploy | pendente |
+
+Ocorrência (02/12/2026, 14:24:39): um *restore* acionado por engano no editor regravou 60 arquivos do
+working tree com uma versão antiga (próxima de `b115f92`). O git não foi afetado: o índice estava
+inalterado desde 12:19 e o reflog estava íntegro. O estado foi preservado em `stash@{0}` ("worktree 14:24
+regredido (restore acidental)") e no patch `worktree-1424-regredido.patch` (pasta local de implantação, fora do repositório)
+(SHA-256 `70d9fd9d…c559`, idêntico ao stash). Depois o working tree foi restaurado para o `4cefbcf`:
+`git fsck` sem erros, árvore limpa, `src` e `scripts` = `6913bfe`. Stash e patch ficam mantidos até
+autorização para descartá-los.
 
 ### E.3 Publicação (depois do portão E.2)
 ```bash
