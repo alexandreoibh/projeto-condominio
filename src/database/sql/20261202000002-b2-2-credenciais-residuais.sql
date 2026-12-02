@@ -1,26 +1,39 @@
 -- =============================================================================
--- B2.2 / B2.2.1 / B2.2.2 — Credenciais RESIDUAIS
+-- B2.2 → B2.2.3 — Credenciais RESIDUAIS
 -- Tabela: "condominio-bh".tb_fin_integracao_bancaria
 --
 -- NÃO EXECUTAR EM PRODUÇÃO sem autorização explícita.
--- Pré-requisito: 20261202000001-b2-2-eliminacao-credenciais.sql aplicado (e a
--- verificação da seção 3 dele OK) e a tabela "condominio-bh".tb_auditoria_seguranca.
+-- Pré-requisito: 20261202000001-b2-2-eliminacao-credenciais.sql aplicado (com
+-- a verificação OK) e a tabela "condominio-bh".tb_auditoria_seguranca.
 --
 -- Equivalente ao script scripts/seguranca/b2-2-credenciais-residuais.js.
 --
 -- Resíduo = linha NÃO ativa (ativo false OU NULL) com qualquer dado de
 -- autenticação ou metadado sensível: client_id, segredo, certificado, chave,
 -- token, expiração/geração do token ou ultimo_erro (linhas anteriores à B2.1.1
--- podem guardar texto bruto do banco). O predicado aparece entre os marcadores
--- RESIDUO e FIM-RESIDUO com texto IDÊNTICO em todos os pontos (conferido em teste)
--- e igual a SQL_RESIDUO em src/integrations/shared/revogacaoCredenciais.js.
+-- podem guardar texto bruto do banco).
 --
--- A eliminação atinge EXATAMENTE os ids e as versões (credenciais_geracao)
--- aprovados no inventário: a tabela é bloqueada para escrita (SHARE ROW
--- EXCLUSIVE) durante a transação, os conjuntos (id, geracao) são comparados
--- nos dois sentidos e qualquer divergência aborta TUDO (RAISE EXCEPTION → o
--- COMMIT vira ROLLBACK). A auditoria é gravada na MESMA transação.
--- Nunca selecionar as colunas de credencial em si: só flags booleanas.
+-- Textos repetidos de propósito e conferidos em teste (idênticos):
+--   * predicado entre os marcadores RESIDUO e FIM-RESIDUO (= SQL_RESIDUO no código);
+--   * bits de presença entre os marcadores SINAIS e FIM-SINAIS (= SQL_SINAIS no script);
+--   * corpo esperado da função do trigger entre os marcadores CORPO e FIM-CORPO
+--     (= migration 20261202000001).
+--
+-- Manifesto (B2.2.3): cada linha é identificada por (id, geracao, versao,
+-- sinais). versao = xmin da linha: QUALQUER alteração depois do inventário
+-- (inclusive só em ultimo_erro ou na expiração do token, sem mudar a geração)
+-- muda a versão e aborta a eliminação. sinais = 8 bits de presença. Nenhum
+-- valor e nenhum hash de credencial é exibido.
+--
+-- A eliminação (bloco 2) é tudo ou nada:
+--   * tabela bloqueada para escrita (SHARE ROW EXCLUSIVE) até o fim;
+--   * aborta se houver risco de efeito colateral: session_replication_role
+--     diferente de origin, trigger adicional habilitado na integração ou na
+--     auditoria, RULE, função/trigger da B2.2 divergentes;
+--   * igualdade EXATA entre resíduos atuais e manifesto, nos dois sentidos;
+--   * UPDATE e auditoria (ator e IP NULL) na mesma transação;
+--   * VALIDAÇÃO DO ESTADO FINAL de cada linha e da sua auditoria antes do COMMIT.
+-- Qualquer divergência → RAISE EXCEPTION → o COMMIT vira ROLLBACK.
 --
 -- Remoção LÓGICA: os valores antigos continuam em backups/PITR do Neon, no
 -- WAL retido e em tuplas mortas até o VACUUM. Não equivale a destruição física.
@@ -31,13 +44,11 @@
 -- -----------------------------------------------------------------------------
 -- 1. INVENTÁRIO (somente leitura) — guardar o resultado e o MANIFESTO
 -- -----------------------------------------------------------------------------
-SELECT id, id_condominio, provider, ambiente, credenciais_geracao AS geracao,
-       (client_id IS NOT NULL)             AS client_id,
-       (client_secret_cifrado IS NOT NULL) AS client_secret,
-       (certificado_cifrado IS NOT NULL)   AS certificado,
-       (chave_privada_cifrada IS NOT NULL) AS chave_privada,
-       (access_token_cifrado IS NOT NULL OR access_token_expira_em IS NOT NULL OR access_token_geracao IS NOT NULL) AS token,
-       (ultimo_erro IS NOT NULL)           AS ultimo_erro,
+SELECT id, id_condominio, provider, ambiente, credenciais_geracao AS geracao, xmin::text AS versao,
+       /*SINAIS*/concat((client_id IS NOT NULL)::int, (client_secret_cifrado IS NOT NULL)::int,
+       (certificado_cifrado IS NOT NULL)::int, (chave_privada_cifrada IS NOT NULL)::int,
+       (access_token_cifrado IS NOT NULL)::int, (access_token_expira_em IS NOT NULL)::int,
+       (access_token_geracao IS NOT NULL)::int, (ultimo_erro IS NOT NULL)::int)/*FIM-SINAIS*/ AS sinais,
        updated_at
   FROM "condominio-bh".tb_fin_integracao_bancaria
  WHERE /*RESIDUO*/ativo IS NOT TRUE
@@ -48,7 +59,11 @@ SELECT id, id_condominio, provider, ambiente, credenciais_geracao AS geracao,
 
 -- MANIFESTO (copiar o texto resultante para o bloco 2, no lugar de /*MANIFESTO*/):
 -- [BLOCO:manifesto]
-SELECT string_agg(format('(%s,%s)', id, credenciais_geracao), ',' ORDER BY id) AS manifesto
+SELECT string_agg(format('(%s,%s,%L,%L)', id, credenciais_geracao, xmin::text,
+       /*SINAIS*/concat((client_id IS NOT NULL)::int, (client_secret_cifrado IS NOT NULL)::int,
+       (certificado_cifrado IS NOT NULL)::int, (chave_privada_cifrada IS NOT NULL)::int,
+       (access_token_cifrado IS NOT NULL)::int, (access_token_expira_em IS NOT NULL)::int,
+       (access_token_geracao IS NOT NULL)::int, (ultimo_erro IS NOT NULL)::int)/*FIM-SINAIS*/), ',' ORDER BY id) AS manifesto
   FROM "condominio-bh".tb_fin_integracao_bancaria
  WHERE /*RESIDUO*/ativo IS NOT TRUE
    AND (client_id IS NOT NULL OR client_secret_cifrado IS NOT NULL OR certificado_cifrado IS NOT NULL
@@ -59,9 +74,9 @@ SELECT string_agg(format('(%s,%s)', id, credenciais_geracao), ',' ORDER BY id) A
 
 -- -----------------------------------------------------------------------------
 -- 2. ELIMINAÇÃO (transação manual, conjunto inteiro ou nada).
---    Substituir /*MANIFESTO*/ pelo texto do bloco 1, ex.: (12,3),(15,1)
+--    Substituir /*MANIFESTO*/ pelo texto do bloco 1, ex.: (12,3,'7811','11110000')
 --    Enquanto o placeholder estiver lá, o INSERT falha (proteção contra
---    execução acidental).
+--    execução acidental). Em caso de erro: executar ROLLBACK.
 --    Durante a transação, gravações na tabela (ex.: conectar, persistir token)
 --    ESPERAM o COMMIT; lock_timeout 5 s evita fila longa.
 -- -----------------------------------------------------------------------------
@@ -70,32 +85,109 @@ SELECT string_agg(format('(%s,%s)', id, credenciais_geracao), ',' ORDER BY id) A
 -- SET LOCAL lock_timeout = '5s';
 -- SET LOCAL statement_timeout = '30s';
 -- LOCK TABLE "condominio-bh".tb_fin_integracao_bancaria IN SHARE ROW EXCLUSIVE MODE;
--- CREATE TEMP TABLE manifesto_b22 (id INTEGER PRIMARY KEY, geracao BIGINT NOT NULL) ON COMMIT DROP;
--- INSERT INTO manifesto_b22 (id, geracao) VALUES /*MANIFESTO*/;
+-- CREATE TEMP TABLE manifesto_b22 (
+--   id INTEGER PRIMARY KEY, geracao BIGINT NOT NULL, versao TEXT NOT NULL, sinais TEXT NOT NULL,
+--   tinha_credencial BOOLEAN, ativo_antes BOOLEAN
+-- ) ON COMMIT DROP;
+-- INSERT INTO manifesto_b22 (id, geracao, versao, sinais) VALUES /*MANIFESTO*/;
 -- DO $$
 -- DECLARE
+--   corpo     text := /*CORPO*/$c$
+-- BEGIN
+--   IF TG_OP = 'INSERT' THEN
+--     NEW.credenciais_geracao := 1;
+--     NEW.access_token_cifrado := NULL;
+--     NEW.access_token_expira_em := NULL;
+--     NEW.access_token_geracao := NULL;
+--     RETURN NEW;
+--   END IF;
+--   NEW.credenciais_geracao := OLD.credenciais_geracao;
+--   IF NEW.client_id IS DISTINCT FROM OLD.client_id
+--      OR NEW.client_secret_cifrado IS DISTINCT FROM OLD.client_secret_cifrado
+--      OR NEW.certificado_cifrado IS DISTINCT FROM OLD.certificado_cifrado
+--      OR NEW.chave_privada_cifrada IS DISTINCT FROM OLD.chave_privada_cifrada
+--      OR NEW.ativo IS DISTINCT FROM OLD.ativo
+--      OR NEW.provider IS DISTINCT FROM OLD.provider
+--      OR NEW.ambiente IS DISTINCT FROM OLD.ambiente THEN
+--     NEW.credenciais_geracao := OLD.credenciais_geracao + 1;
+--     NEW.access_token_cifrado := NULL;
+--     NEW.access_token_expira_em := NULL;
+--     NEW.access_token_geracao := NULL;
+--   END IF;
+--   RETURN NEW;
+-- END
+-- $c$/*FIM-CORPO*/;
 --   fora      integer;
 --   faltando  integer;
 --   esperado  integer;
 --   afetadas  integer;
 --   auditadas integer;
+--   invalidos integer;
+--   n         integer;
 --   marca     text;
 -- BEGIN
---   -- Resíduos atuais que NÃO estão no manifesto (id + geração):
+--   -- (a) Riscos de efeito colateral (estado já congelado pelo LOCK).
+--   IF current_setting('session_replication_role') <> 'origin' THEN
+--     RAISE EXCEPTION 'Efeito colateral possível: session_replication_role = %. Nada foi alterado.', current_setting('session_replication_role');
+--   END IF;
+--   SELECT count(*) INTO n FROM pg_proc p
+--    WHERE p.pronamespace = '"condominio-bh"'::regnamespace AND p.proname = 'fn_fin_integracao_geracao';
+--   IF n <> 1 OR NOT EXISTS (
+--        SELECT 1 FROM pg_proc p
+--         WHERE p.pronamespace = '"condominio-bh"'::regnamespace AND p.proname = 'fn_fin_integracao_geracao'
+--           AND regexp_replace(btrim(p.prosrc), '[[:space:]]+', ' ', 'g') = regexp_replace(btrim(corpo), '[[:space:]]+', ' ', 'g')
+--           AND p.prolang = (SELECT oid FROM pg_language WHERE lanname = 'plpgsql')
+--           AND p.prorettype = 'trigger'::regtype AND p.pronargs = 0 AND NOT p.prosecdef AND p.proconfig IS NULL
+--           AND p.provolatile = 'v' AND NOT p.proisstrict AND p.prokind = 'f') THEN
+--     RAISE EXCEPTION 'Efeito colateral possível: função fn_fin_integracao_geracao divergente. Nada foi alterado.';
+--   END IF;
+--   IF (SELECT count(*) FROM pg_trigger t JOIN pg_proc p ON p.oid = t.tgfoid
+--        WHERE t.tgrelid = '"condominio-bh".tb_fin_integracao_bancaria'::regclass AND NOT t.tgisinternal
+--          AND t.tgname = 'trg_fin_integracao_geracao' AND t.tgenabled = 'O'
+--          AND p.pronamespace = '"condominio-bh"'::regnamespace AND p.proname = 'fn_fin_integracao_geracao') <> 1 THEN
+--     RAISE EXCEPTION 'Efeito colateral possível: trigger trg_fin_integracao_geracao ausente ou desabilitado. Nada foi alterado.';
+--   END IF;
+--   IF EXISTS (SELECT 1 FROM pg_trigger t JOIN pg_proc p ON p.oid = t.tgfoid
+--               WHERE t.tgrelid = '"condominio-bh".tb_fin_integracao_bancaria'::regclass AND NOT t.tgisinternal
+--                 AND t.tgenabled <> 'D'
+--                 AND NOT (t.tgname = 'trg_fin_integracao_geracao' AND p.pronamespace = '"condominio-bh"'::regnamespace
+--                          AND p.proname = 'fn_fin_integracao_geracao')) THEN
+--     RAISE EXCEPTION 'Efeito colateral possível: trigger adicional habilitado na tabela de integração. Nada foi alterado.';
+--   END IF;
+--   IF EXISTS (SELECT 1 FROM pg_trigger t
+--               WHERE t.tgrelid = '"condominio-bh".tb_auditoria_seguranca'::regclass AND NOT t.tgisinternal AND t.tgenabled <> 'D') THEN
+--     RAISE EXCEPTION 'Efeito colateral possível: trigger habilitado na tabela de auditoria. Nada foi alterado.';
+--   END IF;
+--   IF EXISTS (SELECT 1 FROM pg_rewrite r
+--               WHERE r.ev_class IN ('"condominio-bh".tb_fin_integracao_bancaria'::regclass, '"condominio-bh".tb_auditoria_seguranca'::regclass)
+--                 AND r.rulename <> '_RETURN') THEN
+--     RAISE EXCEPTION 'Efeito colateral possível: RULE na tabela de integração ou de auditoria. Nada foi alterado.';
+--   END IF;
+--
+--   -- (b) Resíduos atuais × manifesto (id, geração, versão da linha, sinais), nos dois sentidos.
 --   SELECT count(*) INTO fora FROM (
---     SELECT id, credenciais_geracao FROM "condominio-bh".tb_fin_integracao_bancaria
+--     SELECT id, credenciais_geracao, xmin::text,
+--            /*SINAIS*/concat((client_id IS NOT NULL)::int, (client_secret_cifrado IS NOT NULL)::int,
+--        (certificado_cifrado IS NOT NULL)::int, (chave_privada_cifrada IS NOT NULL)::int,
+--        (access_token_cifrado IS NOT NULL)::int, (access_token_expira_em IS NOT NULL)::int,
+--        (access_token_geracao IS NOT NULL)::int, (ultimo_erro IS NOT NULL)::int)/*FIM-SINAIS*/
+--       FROM "condominio-bh".tb_fin_integracao_bancaria
 --      WHERE /*RESIDUO*/ativo IS NOT TRUE
 --    AND (client_id IS NOT NULL OR client_secret_cifrado IS NOT NULL OR certificado_cifrado IS NOT NULL
 --         OR chave_privada_cifrada IS NOT NULL OR access_token_cifrado IS NOT NULL OR access_token_expira_em IS NOT NULL
 --         OR access_token_geracao IS NOT NULL OR ultimo_erro IS NOT NULL)/*FIM-RESIDUO*/
 --     EXCEPT
---     SELECT id, geracao FROM manifesto_b22
+--     SELECT id, geracao, versao, sinais FROM manifesto_b22
 --   ) d;
---   -- Itens do manifesto que NÃO são resíduos com a mesma geração:
 --   SELECT count(*) INTO faltando FROM (
---     SELECT id, geracao FROM manifesto_b22
+--     SELECT id, geracao, versao, sinais FROM manifesto_b22
 --     EXCEPT
---     SELECT id, credenciais_geracao FROM "condominio-bh".tb_fin_integracao_bancaria
+--     SELECT id, credenciais_geracao, xmin::text,
+--            /*SINAIS*/concat((client_id IS NOT NULL)::int, (client_secret_cifrado IS NOT NULL)::int,
+--        (certificado_cifrado IS NOT NULL)::int, (chave_privada_cifrada IS NOT NULL)::int,
+--        (access_token_cifrado IS NOT NULL)::int, (access_token_expira_em IS NOT NULL)::int,
+--        (access_token_geracao IS NOT NULL)::int, (ultimo_erro IS NOT NULL)::int)/*FIM-SINAIS*/
+--       FROM "condominio-bh".tb_fin_integracao_bancaria
 --      WHERE /*RESIDUO*/ativo IS NOT TRUE
 --    AND (client_id IS NOT NULL OR client_secret_cifrado IS NOT NULL OR certificado_cifrado IS NOT NULL
 --         OR chave_privada_cifrada IS NOT NULL OR access_token_cifrado IS NOT NULL OR access_token_expira_em IS NOT NULL
@@ -105,6 +197,16 @@ SELECT string_agg(format('(%s,%s)', id, credenciais_geracao), ',' ORDER BY id) A
 --     RAISE EXCEPTION 'Manifesto divergente (fora do manifesto: %, ausentes/alterados: %). Nada foi alterado.', fora, faltando;
 --   END IF;
 --
+--   -- (c) Estado anterior, para a geração esperada (+1 se havia credencial
+--   --     principal ou ativo NULL; igual se só metadado).
+--   UPDATE manifesto_b22 m
+--      SET tinha_credencial = (t.client_id IS NOT NULL OR t.client_secret_cifrado IS NOT NULL
+--                              OR t.certificado_cifrado IS NOT NULL OR t.chave_privada_cifrada IS NOT NULL),
+--          ativo_antes = t.ativo
+--     FROM "condominio-bh".tb_fin_integracao_bancaria t
+--    WHERE t.id = m.id;
+--
+--   -- (d) Eliminação.
 --   UPDATE "condominio-bh".tb_fin_integracao_bancaria
 --      SET ativo = false,
 --          client_id = NULL,
@@ -122,6 +224,7 @@ SELECT string_agg(format('(%s,%s)', id, credenciais_geracao), ',' ORDER BY id) A
 --     FROM manifesto_b22 m
 --    WHERE tb_fin_integracao_bancaria.id = m.id
 --      AND tb_fin_integracao_bancaria.credenciais_geracao = m.geracao
+--      AND tb_fin_integracao_bancaria.xmin::text = m.versao
 --      AND /*RESIDUO*/ativo IS NOT TRUE
 --    AND (client_id IS NOT NULL OR client_secret_cifrado IS NOT NULL OR certificado_cifrado IS NOT NULL
 --         OR chave_privada_cifrada IS NOT NULL OR access_token_cifrado IS NOT NULL OR access_token_expira_em IS NOT NULL
@@ -132,8 +235,8 @@ SELECT string_agg(format('(%s,%s)', id, credenciais_geracao), ',' ORDER BY id) A
 --     RAISE EXCEPTION 'Eliminação atingiu % linha(s), manifesto tem %. Nada foi alterado.', afetadas, esperado;
 --   END IF;
 --
---   -- Auditoria NA MESMA transação; ator e IP NULL (nenhum usuário inventado).
---   SELECT 'md5:' || left(md5(string_agg(format('(%s,%s)', id, geracao), ',' ORDER BY id)), 16) INTO marca FROM manifesto_b22;
+--   -- (e) Auditoria NA MESMA transação; ator e IP NULL (nenhum usuário inventado).
+--   SELECT 'md5:' || left(md5(string_agg(format('(%s,%s,%s,%s)', id, geracao, versao, sinais), ',' ORDER BY id)), 16) INTO marca FROM manifesto_b22;
 --   INSERT INTO "condominio-bh".tb_auditoria_seguranca
 --          (id_usuario_ator, id_condominio, acao, entidade, entidade_id, detalhes, ip, created_at)
 --   SELECT NULL, t.id_condominio, 'integracao_credenciais_residuais_eliminadas', 'integracao_bancaria', t.id::text,
@@ -141,12 +244,43 @@ SELECT string_agg(format('(%s,%s)', id, credenciais_geracao), ',' ORDER BY id) A
 --                            'geracao_eliminada', m.geracao::text, 'manifesto', marca,
 --                            'origem', 'procedimento_residuos_sql')::text,
 --          NULL, NOW()
---     FROM "condominio-bh".tb_fin_integracao_bancaria t JOIN manifesto_b22 m ON m.id = t.id;
+--     FROM "condominio-bh".tb_fin_integracao_bancaria t JOIN manifesto_b22 m ON m.id = t.id
+--    ORDER BY t.id;
 --   GET DIAGNOSTICS auditadas = ROW_COUNT;
 --   IF auditadas <> esperado THEN
 --     RAISE EXCEPTION 'Auditoria registrou % linha(s), manifesto tem %. Nada foi alterado.', auditadas, esperado;
 --   END IF;
---   RAISE NOTICE 'Credenciais residuais eliminadas e auditadas: % linha(s).', afetadas;
+--
+--   -- [PONTO-DE-TESTE:apos-update]
+--
+--   -- (f) ESTADO FINAL de cada linha do manifesto e da sua auditoria, antes do COMMIT.
+--   SELECT count(*) INTO invalidos
+--     FROM manifesto_b22 m
+--     LEFT JOIN "condominio-bh".tb_fin_integracao_bancaria t ON t.id = m.id
+--    WHERE t.id IS NULL
+--       OR NOT (t.ativo IS FALSE
+--               AND t.status_conexao = 'revogada'
+--               AND t.client_id IS NULL AND t.client_secret_cifrado IS NULL AND t.certificado_cifrado IS NULL
+--               AND t.chave_privada_cifrada IS NULL AND t.access_token_cifrado IS NULL AND t.access_token_expira_em IS NULL
+--               AND t.access_token_geracao IS NULL AND t.ultimo_erro IS NULL
+--               AND t.credenciais_eliminadas_em = now()
+--               AND t.credenciais_eliminadas_por IS NULL
+--               AND t.credenciais_geracao = m.geracao + CASE WHEN m.tinha_credencial OR m.ativo_antes IS DISTINCT FROM false THEN 1 ELSE 0 END
+--               AND (SELECT count(*) FROM "condominio-bh".tb_auditoria_seguranca a
+--                     WHERE a.entidade = 'integracao_bancaria' AND a.entidade_id = t.id::text
+--                       AND a.acao = 'integracao_credenciais_residuais_eliminadas' AND a.created_at = now()) = 1
+--               AND EXISTS (SELECT 1 FROM "condominio-bh".tb_auditoria_seguranca a
+--                            WHERE a.entidade = 'integracao_bancaria' AND a.entidade_id = t.id::text
+--                              AND a.acao = 'integracao_credenciais_residuais_eliminadas' AND a.created_at = now()
+--                              AND a.id_usuario_ator IS NULL AND a.ip IS NULL
+--                              AND a.id_condominio IS NOT DISTINCT FROM t.id_condominio
+--                              AND (a.detalhes::jsonb ->> 'geracao_eliminada') = m.geracao::text
+--                              AND (a.detalhes::jsonb ->> 'manifesto') = marca
+--                              AND (a.detalhes::jsonb ->> 'origem') = 'procedimento_residuos_sql'));
+--   IF invalidos > 0 THEN
+--     RAISE EXCEPTION 'Estado final divergente em % linha(s). Nada foi alterado.', invalidos;
+--   END IF;
+--   RAISE NOTICE 'Credenciais residuais eliminadas, auditadas e conferidas: % linha(s).', afetadas;
 -- END $$;
 -- COMMIT;
 -- -- [FIM:eliminacao]

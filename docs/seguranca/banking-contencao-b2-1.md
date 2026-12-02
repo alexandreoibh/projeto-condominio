@@ -654,3 +654,81 @@ Registros financeiros (cobranças, receitas, webhooks) ficam idênticos em todos
 - A auditoria da revogação pela API continua best-effort; a dos resíduos agora é transacional.
 - O CHECK continua `NOT VALID` até o VALIDATE manual.
 - Continuam valendo: limites físicos (backups, PITR, WAL), revogação no portal de cada banco e o código anterior durante a transição.
+
+# B2.2.3 — Pontos finais da revisão pré-deploy
+
+A migration `20261202000001` foi alterada no próprio arquivo de novo (nunca foi aplicada). Ela atualiza schemas das versões `cd5406a`, `32fad49` e `f16ee8d`, todas com fixture em `tests/pg/fixtures/`. **Esta seção substitui o que houver de diferente nas seções B2.2 a B2.2.2.** O escopo funcional da B2.2 e a API não mudaram.
+
+## UP e verificação no mesmo bloco atômico
+- A seção 2 do SQL é `BEGIN;` + **um único `DO $up$`** + `COMMIT;`, e o bloco aplica colunas, CHECK, função e trigger e, **antes de terminar, executa a verificação estrutural completa**.
+- Um `DO` é atômico por si só: qualquer divergência desfaz tudo, inclusive no DBeaver em autocommit. Com BEGIN, um erro deixa a transação abortada, e basta executar ROLLBACK.
+- A migration executa exatamente esse trecho; o DBeaver e o Sequelize são idênticos.
+- A verificação avulsa (seção 3) tem o mesmo texto entre os marcadores VERIFICACAO, conferido em teste.
+- Testado:
+  - divergência (sobrecarga da função) com a seção inteira, só o bloco DO ou a migration → nada aplicado, nem o DROP NOT NULL;
+  - execução da seção como no DBeaver → aplica e verifica.
+
+## Função do trigger comparada integralmente
+- O corpo fica uma única vez numa variável (`corpo`), usada para criar (`CREATE OR REPLACE ... AS %L`) e para verificar.
+- **Verificação:**
+  - uma única função com esse nome no schema (sem sobrecarga);
+  - **todos os tokens do corpo** comparados com o esperado, com espaços normalizados, o que tolera o descomentar no DBeaver;
+  - atributos: `prolang` plpgsql, retorno `trigger`, sem argumentos, `prosecdef` false, `proconfig` NULL (sem `SET search_path`), VOLATILE, não STRICT, `prokind` 'f'.
+- **Adulterações que preservavam todos os fragmentos conferidos na B2.2.2 agora são detectadas:**
+  - instrução extra;
+  - `RETURN NULL` antecipado;
+  - token mantido no INSERT;
+  - SECURITY DEFINER;
+  - `SET search_path`;
+  - STRICT;
+  - IMMUTABLE;
+  - sobrecarga.
+
+  Reaplicar a migration restaura corpo e atributos; com sobrecarga, ela aborta.
+- O script de resíduos compara o corpo **exato** (lido do próprio SQL da migration).
+
+## Eliminação residual
+- **Manifesto `b2.2.3`:** cada item é `{ id, geracao, versao, sinais }`.
+  - `versao` = `xmin` da linha. Qualquer UPDATE muda a versão, inclusive só em `ultimo_erro`, na expiração ou no próprio token, sem mudar a geração.
+  - `sinais` = 8 bits de presença.
+  - Sem valores e sem hashes de credencial. A assinatura sha256 cobre o manifesto (ids, gerações, versões e bits), não credenciais.
+  - `VACUUM (FREEZE)` **preserva** o `xmin` exibido (testado no PostgreSQL 15). Se uma reescrita da tabela mudar a versão, o resultado é uma divergência segura: refazer o inventário.
+- **Efeitos colaterais** (checados depois do LOCK, antes de qualquer alteração). A eliminação aborta (`EFEITO_COLATERAL_POSSIVEL` no script, `RAISE` no SQL) quando houver:
+  - `session_replication_role` diferente de `origin`;
+  - outro trigger habilitado na tabela de integração (trigger desabilitado não dispara e é permitido);
+  - trigger habilitado em `tb_auditoria_seguranca`;
+  - RULE em qualquer das duas tabelas;
+  - `trg_fin_integracao_geracao` ausente ou desabilitado;
+  - função da B2.2 divergente.
+- **Estado final antes do COMMIT** (script e SQL). Para cada id do manifesto, confere:
+  - `ativo = false` e `status_conexao = 'revogada'`;
+  - as 8 colunas sensíveis NULL;
+  - `credenciais_eliminadas_em = now()` e `credenciais_eliminadas_por` NULL;
+  - geração = do manifesto + 1 se havia credencial principal (ou `ativo` NULL), senão igual;
+  - **exatamente uma** auditoria da transação com ator e IP NULL, condomínio da linha, geração eliminada, marca do manifesto e origem corretas.
+
+  Qualquer divergência → rollback integral. Testado com adulterações injetadas depois do UPDATE: `ultimo_erro` regravado, linha reativada, auditoria apagada, duplicada, com geração errada ou com ator inventado.
+- Os INSERTs de auditoria usam `ORDER BY id` (ordem determinística).
+
+## Artefatos versionados (`docs/seguranca/b2-2/`)
+- **`precheck-producao-somente-leitura.sql`:**
+  - transação READ ONLY e ROLLBACK;
+  - estrutura, constraints, triggers, funções, permissões, incompatíveis, providers inválidos, resíduos e compatibilidade com 95e7c7f;
+  - e também triggers e regras na auditoria e `session_replication_role`.
+
+  Testado nos schemas anterior e posterior à migration; uma escrita injetada é recusada (25006).
+- **`contrato-api-bancaria-b2-2-3.md`:** contrato vigente consolidado para o frontend. **Sem mudança na API** em relação à B2.2.2.
+- **`tests/docsSegurancaB22.test.js`:**
+  - garante que a pasta não tem caminhos locais, e-mails, URLs de conexão, material de chave, JWT nem tokens longos;
+  - confere que a pré-checagem só tem leitura (fora de literais).
+
+## Riscos residuais da B2.2.3
+- Uma reescrita física da tabela (ex.: `VACUUM FULL`, `CLUSTER`) entre o inventário e a eliminação muda o `xmin`. O resultado é uma divergência segura: refazer o inventário.
+- A comparação do corpo nos blocos SQL comentados ignora diferenças só de espaços (nunca de tokens). O UP e o script comparam o texto exato.
+- Continuam valendo:
+  - lock de tabela na eliminação (janela combinada);
+  - CHECK `NOT VALID` até o VALIDATE;
+  - auditoria da revogação pela API best-effort;
+  - limites físicos (backups, PITR, WAL);
+  - revogação no portal de cada banco;
+  - o código anterior durante a transição.

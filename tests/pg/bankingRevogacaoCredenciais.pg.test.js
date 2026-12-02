@@ -1,6 +1,6 @@
 'use strict';
 
-// B2.2 / B2.2.1 / B2.2.2 — revogação de credenciais contra PostgreSQL REAL,
+// B2.2 → B2.2.3 — revogação de credenciais contra PostgreSQL REAL,
 // local e descartável: migration (do zero, idempotência, atualização a partir
 // de cd5406a e 32fad49, verificação da definição REAL de colunas/CHECK/trigger,
 // down não destrutivo, SequelizeMeta), CHECK (mesma matriz do JS, ativo e
@@ -75,7 +75,7 @@ descrever('B2.2 — credenciais bancárias em PostgreSQL real', () => {
   const q = async (sql, replacements) => sequelize.query(sql, { replacements, type: 'SELECT' });
   const linha = async (id) => (await q(`SELECT * FROM ${T} WHERE id = :id`, { id }))[0];
   const todas = async () => JSON.stringify(await q(`SELECT * FROM ${T} ORDER BY id`));
-  const auditorias = async () => q(`SELECT * FROM ${S}.tb_auditoria_seguranca ORDER BY id`);
+  const auditorias = async () => q(`SELECT * FROM ${S}.tb_auditoria_seguranca ORDER BY entidade_id::int, id`);
   const c = (v) => cipher.encrypt(v);
 
   async function recriarSchema({ comB22 = true, comAuditoria = true } = {}) {
@@ -182,10 +182,32 @@ descrever('B2.2 — credenciais bancárias em PostgreSQL real', () => {
       expect(residuais.SQL_INVENTARIO).toContain(revogacao.SQL_RESIDUO);
     });
 
-    test('migration = bloco UP + bloco de verificação do SQL do DBeaver', () => {
-      expect(ler(SQL1)).toContain(migracao._montarSqlUp());
-      expect(migracao._montarSqlUp()).toMatch(/LOCK|lock_timeout/);
-      expect(migracao._blocoComentado('verificacao')).toMatch(/RAISE EXCEPTION 'B2\.2 verificação: trigger/);
+    test('migration = trecho BEGIN…COMMIT do SQL (UP + verificação num único DO)', () => {
+      const up = migracao._montarSqlUp();
+      expect(ler(SQL1)).toContain(up);
+      expect(up.match(/\bDO \$up\$/g)).toHaveLength(1);
+      expect(up).toMatch(/\/\*VERIFICACAO\*\/[\s\S]*\/\*FIM-VERIFICACAO\*\/\s*END\s*\$up\$;\s*$/);
+    });
+
+    test('verificação idêntica no UP e na verificação avulsa (seção 3)', () => {
+      const v = trechos(SQL1, '/*VERIFICACAO*/', '/*FIM-VERIFICACAO*/');
+      expect(v).toHaveLength(2);
+      expect(v[0]).toBe(v[1]);
+      expect(v[0]).toMatch(/fn\.prosrc/);
+    });
+
+    test('corpo da função idêntico no UP, na verificação avulsa e no SQL de resíduos', () => {
+      const c = [...trechos(SQL1, '/*CORPO*/', '/*FIM-CORPO*/'), ...trechos(SQL2, '/*CORPO*/', '/*FIM-CORPO*/')];
+      expect(c).toHaveLength(3);
+      expect(new Set(c).size).toBe(1);
+      expect(normalizar(`$c$${migracao._corpoFuncaoGeracao()}$c$`)).toBe(c[0]);
+    });
+
+    test('bits de presença (SINAIS) idênticos no SQL de resíduos e no script', () => {
+      const r = trechos(SQL2, '/*SINAIS*/', '/*FIM-SINAIS*/');
+      expect(r.length).toBeGreaterThanOrEqual(4);
+      expect(new Set(r).size).toBe(1);
+      expect(r[0]).toBe(normalizar(residuais.SQL_SINAIS));
     });
   });
 
@@ -209,7 +231,7 @@ descrever('B2.2 — credenciais bancárias em PostgreSQL real', () => {
         ['credenciais_eliminadas_em', 'YES', 'timestamp with time zone', null], ['credenciais_eliminadas_por', 'YES', 'integer', null],
         ['credenciais_geracao', 'NO', 'bigint', '1']
       ]);
-      expect(await defCheck()).toMatchObject({ convalidated: false, versao: 'b2.2.2' });
+      expect(await defCheck()).toMatchObject({ convalidated: false, versao: 'b2.2.3' });
       const [tg] = await q(`SELECT tgenabled, pg_get_triggerdef(oid) AS def FROM pg_trigger WHERE tgrelid = '"condominio-bh".tb_fin_integracao_bancaria'::regclass AND tgname = 'trg_fin_integracao_geracao'`);
       expect(tg.tgenabled).toBe('O');
       expect(tg.def).toMatch(/BEFORE INSERT OR UPDATE ON "condominio-bh"\.tb_fin_integracao_bancaria FOR EACH ROW/);
@@ -246,7 +268,7 @@ descrever('B2.2 — credenciais bancárias em PostgreSQL real', () => {
       await sequelize.query(`UPDATE ${T} SET client_secret_cifrado = :s WHERE id = 1`, { replacements: { s: c('segredo-1') } });
       const antes = await linha(1);
       await migracao.up({ sequelize });
-      expect((await defCheck()).versao).toBe('b2.2.2');
+      expect((await defCheck()).versao).toBe('b2.2.3');
       await expect(sequelize.query(`UPDATE ${T} SET client_secret_cifrado = '   ' WHERE id = 1`)).rejects.toThrow(/ck_fin_integracao_ativa_credenciais/);
       const depois = await linha(1);
       for (const col of Object.keys(antes)) expect(depois[col]).toEqual(antes[col]);
@@ -267,7 +289,7 @@ descrever('B2.2 — credenciais bancárias em PostgreSQL real', () => {
       expect(await todas()).toBe(dados);
       expect((await linha(2)).credenciais_geracao).toBe('2');
       const nova = await defCheck();
-      expect(nova.versao).toBe('b2.2.2');
+      expect(nova.versao).toBe('b2.2.3');
       expect(nova.def).not.toBe(def32);
       // Provider desconhecido ativo: a regra antiga aceitava; a nova recusa.
       await expect(sequelize.query(`UPDATE ${T} SET provider = 'outro' WHERE id = 1`)).rejects.toThrow(/ck_fin_integracao_ativa_credenciais/);
@@ -671,7 +693,11 @@ descrever('B2.2 — credenciais bancárias em PostgreSQL real', () => {
     test('inventário: inclui resíduos só de metadado; manifesto assinado; sem valores; nada alterado', async () => {
       const antes = await todas();
       const inv = await residuais.inventariar();
-      expect(inv.manifesto.itens).toEqual([{ id: 1, geracao: '1' }, { id: 2, geracao: '1' }, { id: 5, geracao: '1' }, { id: 6, geracao: '1' }]);
+      expect(inv.manifesto.itens.map(({ id, geracao, sinais }) => ({ id, geracao, sinais }))).toEqual([
+        { id: 1, geracao: '1', sinais: '11110000' }, { id: 2, geracao: '1', sinais: '11000000' },
+        { id: 5, geracao: '1', sinais: '00000010' }, { id: 6, geracao: '1', sinais: '00000001' }]);
+      for (const i of inv.manifesto.itens) expect(i.versao).toMatch(/^\d+$/);
+      expect(Object.keys(inv.manifesto.itens[0]).sort()).toEqual(['geracao', 'id', 'sinais', 'versao']);
       expect(inv.linhas.find((l) => l.id === 5)).toMatchObject({ client_id: false, token: true });
       expect(inv.linhas.find((l) => l.id === 6)).toMatchObject({ client_id: false, ultimo_erro: true });
       expect(JSON.stringify(inv)).not.toMatch(/client-id-|segredo-|erro bruto|:[0-9a-f]{20,}/);
@@ -781,7 +807,7 @@ descrever('B2.2 — credenciais bancárias em PostgreSQL real', () => {
     });
 
     test('id inexistente no manifesto (assinatura válida) → divergência, nada alterado', async () => {
-      const itens = [{ id: 1, geracao: '1' }, { id: 2, geracao: '1' }, { id: 5, geracao: '1' }, { id: 6, geracao: '1' }, { id: 99, geracao: '1' }];
+      const itens = [...(await residuais.inventariar()).manifesto.itens, { id: 99, geracao: '1', versao: '1', sinais: '11110000' }];
       const manifesto = { versao: residuais.VERSAO_MANIFESTO, itens, assinatura: residuais.assinar(itens) };
       const antes = await todas();
       const erro = await residuais.eliminarResiduos(OK(manifesto)).catch((e) => e);
@@ -824,7 +850,7 @@ descrever('B2.2 — credenciais bancárias em PostgreSQL real', () => {
 
       test('manifesto exato: elimina os itens (inclusive só-metadado) e audita na mesma transação', async () => {
         const m = await manifestoTexto();
-        expect(m).toBe('(1,1),(2,1),(5,1),(6,1)');
+        expect(m).toMatch(/^\(1,1,'\d+','11110000'\),\(2,1,'\d+','11000000'\),\(5,1,'\d+','00000010'\),\(6,1,'\d+','00000001'\)$/);
         expect(await executarBloco(m)).toBeNull();
         for (const id of [1, 2, 5, 6]) {
           const l = await linha(id);
@@ -854,7 +880,7 @@ descrever('B2.2 — credenciais bancárias em PostgreSQL real', () => {
         ['id inexistente', null]
       ])('divergência — %s → RAISE e rollback integral', async (_n, mudar) => {
         let m = await manifestoTexto();
-        if (mudar) await mudar(); else m = `${m},(99,1)`;
+        if (mudar) await mudar(); else m = `${m},(99,1,'1','11110000')`;
         const antes = await todas();
         const erro = await executarBloco(m);
         expect(String(erro && erro.message)).toMatch(/Manifesto divergente/);
@@ -877,6 +903,335 @@ descrever('B2.2 — credenciais bancárias em PostgreSQL real', () => {
           cli.release();
         }
       }, 20000);
+    });
+  });
+
+  // ═══ B2.2.3 ═══════════════════════════════════════════════════════════════
+  async function executarCliente(sql) {
+    const cli = await pool.connect();
+    try {
+      const r = await cli.query(sql);
+      return { erro: null, resultados: [].concat(r) };
+    } catch (e) {
+      await cli.query('ROLLBACK').catch(() => {});
+      return { erro: e, resultados: [] };
+    } finally { cli.release(); }
+  }
+
+  describe('B2.2.3 — migration atômica e função comparada integralmente', () => {
+    const secao2 = () => {
+      const t = ler(SQL1);
+      const i = t.indexOf('\nBEGIN;', t.indexOf('-- 2. UP'));
+      const f = t.indexOf('\nCOMMIT;', i);
+      return t.slice(i + 1, f + '\nCOMMIT;'.length);
+    };
+    const somenteDo = () => {
+      const up = migracao._montarSqlUp();
+      return up.slice(up.indexOf('DO $up$'));
+    };
+    const SOBRECARGA = `CREATE FUNCTION ${S}.fn_fin_integracao_geracao(integer) RETURNS integer LANGUAGE sql AS 'SELECT 1'`;
+    const FRAGMENTOS_ANTIGOS = [
+      'NEW.credenciais_geracao := 1;', 'NEW.credenciais_geracao := OLD.credenciais_geracao;',
+      'NEW.credenciais_geracao := OLD.credenciais_geracao + 1;', 'OR NEW.provider IS DISTINCT FROM OLD.provider',
+      'OR NEW.ambiente IS DISTINCT FROM OLD.ambiente', 'NEW.access_token_geracao := NULL;'
+    ];
+    const recriarFuncao = (corpo, atributos = '') => sequelize.query(
+      `CREATE OR REPLACE FUNCTION ${S}.fn_fin_integracao_geracao() RETURNS trigger LANGUAGE plpgsql ${atributos} AS $q$${corpo}$q$`
+    );
+
+    test('seção 2 executada como no DBeaver (BEGIN…COMMIT) aplica e verifica', async () => {
+      await recriarSchema({ comB22: false });
+      await inserir({ id: 1 });
+      const { erro } = await executarCliente(secao2());
+      expect(erro).toBeNull();
+      await expect(verificar()).resolves.toBeDefined();
+      expect((await defCheck()).versao).toBe('b2.2.3');
+    });
+
+    test.each([['seção 2 inteira (BEGIN…COMMIT)', 'secao'], ['só o bloco DO (DBeaver em autocommit)', 'do'], ['migration Sequelize', 'migration']])(
+      '%s: verificação falha no fim → NADA é aplicado', async (_n, modo) => {
+        await recriarSchema({ comB22: false });
+        await inserir({ id: 1 });
+        await sequelize.query(SOBRECARGA); // faz a verificação final falhar
+        const antes = await catalogo();
+        const dados = await todas();
+        let erro;
+        if (modo === 'migration') erro = await migracao.up({ sequelize }).then(() => null, (e) => e);
+        else ({ erro } = await executarCliente(modo === 'secao' ? secao2() : somenteDo()));
+        expect(String(erro && erro.message)).toMatch(/esperada 1 função fn_fin_integracao_geracao/);
+        expect(await catalogo()).toBe(antes);
+        expect(await todas()).toBe(dados);
+        const [cid] = await q(`SELECT is_nullable FROM information_schema.columns WHERE table_schema = 'condominio-bh' AND table_name = 'tb_fin_integracao_bancaria' AND column_name = 'client_id'`);
+        expect(cid.is_nullable).toBe('NO');
+      });
+
+    test.each([
+      ['instrução extra (mantém ativo do OLD)', (c) => c.replace('  NEW.credenciais_geracao := OLD.credenciais_geracao;\n', '  NEW.credenciais_geracao := OLD.credenciais_geracao;\n  NEW.ativo := OLD.ativo;\n'), ''],
+      ['RETURN NULL antecipado', (c) => c.replace('BEGIN\n', "BEGIN\n  IF NEW.provider = 'inter' THEN RETURN NULL; END IF;\n"), ''],
+      ['token preservado no INSERT', (c) => c.replace('    NEW.access_token_cifrado := NULL;\n', '    NEW.access_token_cifrado := NEW.access_token_cifrado;\n'), ''],
+      ['SECURITY DEFINER', (c) => c, 'SECURITY DEFINER'],
+      ['SET search_path', (c) => c, 'SET search_path = public'],
+      ['STRICT', (c) => c, 'STRICT'],
+      ['IMMUTABLE', (c) => c, 'IMMUTABLE']
+    ])('adulteração que preserva todos os fragmentos antigos — %s → verificação falha; reaplicar restaura', async (_n, mudar, atributos) => {
+      await recriarSchema();
+      await inserir({ id: 1 });
+      const corpo = mudar(migracao._corpoFuncaoGeracao());
+      await recriarFuncao(corpo, atributos);
+      const [{ prosrc }] = await q(`SELECT prosrc FROM pg_proc WHERE proname = 'fn_fin_integracao_geracao'`);
+      for (const f of FRAGMENTOS_ANTIGOS) expect(prosrc).toContain(f); // a verificação por fragmentos (B2.2.2) passaria
+      await expect(verificar()).rejects.toThrow(/função fn_fin_integracao_geracao com corpo ou atributos divergentes/);
+      await migracao.up({ sequelize });
+      await expect(verificar()).resolves.toBeDefined();
+      const [f] = await q(`SELECT prosrc, prosecdef, proconfig, proisstrict, provolatile FROM pg_proc WHERE proname = 'fn_fin_integracao_geracao'`);
+      expect(f).toEqual({ prosrc: migracao._corpoFuncaoGeracao(), prosecdef: false, proconfig: null, proisstrict: false, provolatile: 'v' });
+    });
+
+    test('só espaços/indentação diferentes no corpo (ex.: descomentado no DBeaver) → verificação aceita', async () => {
+      await recriarSchema();
+      await recriarFuncao(migracao._corpoFuncaoGeracao().replace(/\n {2}/g, '\n    ').replace(/\n/g, '\n\n'));
+      await expect(verificar()).resolves.toBeDefined();
+    });
+
+    test('sobrecarga da função no schema → verificação e migration falham', async () => {
+      await recriarSchema();
+      await sequelize.query(SOBRECARGA);
+      await expect(verificar()).rejects.toThrow(/esperada 1 função/);
+      await expect(migracao.up({ sequelize })).rejects.toThrow(/esperada 1 função/);
+    });
+
+    test('atualiza a partir do f16ee8d: função e comentário substituídos; dados e gerações preservados', async () => {
+      await recriarSchema({ comB22: false });
+      await inserir({ id: 1 });
+      await inserir({ id: 2 });
+      await sequelize.query(ler(FIXTURE('f16ee8d')));
+      await sequelize.query(`UPDATE ${T} SET client_secret_cifrado = 'outro' WHERE id = 2`);
+      const dados = await todas();
+      await migracao.up({ sequelize });
+      expect(await todas()).toBe(dados);
+      expect((await linha(2)).credenciais_geracao).toBe('2');
+      expect((await defCheck()).versao).toBe('b2.2.3');
+      const [f] = await q(`SELECT prosrc FROM pg_proc WHERE proname = 'fn_fin_integracao_geracao'`);
+      expect(f.prosrc).toBe(migracao._corpoFuncaoGeracao());
+      await expect(verificar()).resolves.toBeDefined();
+    });
+  });
+
+  describe('B2.2.3 — resíduos: versão da linha, efeitos colaterais e estado final', () => {
+    const OK = (m, extra = {}) => ({ manifesto: m, assinatura: m.assinatura, confirmacao: residuais.FRASE_CONFIRMACAO, alvoConfirmado: 'h', hostAtual: 'h', ...extra });
+    const FUNCAO_EXTRA = `CREATE FUNCTION ${S}.fx_extra() RETURNS trigger LANGUAGE plpgsql AS $f$ BEGIN RETURN NEW; END $f$`;
+
+    beforeEach(async () => {
+      await recriarSchema();
+      await inserir({ id: 1, ativo: false });
+      await inserir({ id: 2, ativo: false, provider: 'itau', semCert: true, token: false });
+      await inserir({ id: 3, ativo: true });
+      await sequelize.query(`INSERT INTO ${T} (id, id_condominio, provider, ambiente, ativo) VALUES (6, 1, 'inter', 'sandbox', false)`);
+      await sequelize.query(`UPDATE ${T} SET ultimo_erro = 'erro bruto antigo do banco' WHERE id = 6`);
+      // Token num resíduo (UPDATE só de token não muda a geração).
+      await sequelize.query(`UPDATE ${T} SET access_token_cifrado = 'tok-ficticio', access_token_expira_em = NOW() + interval '1 hour' WHERE id = 1`);
+      await historico(1);
+    });
+
+    test('manifesto: só id, geração, versão (xmin) e bits; nenhum valor nem hash de credencial', async () => {
+      const inv = await residuais.inventariar();
+      expect(inv.manifesto.versao).toBe('b2.2.3');
+      expect(inv.manifesto.itens.map((i) => [i.id, i.geracao, i.sinais])).toEqual([[1, '1', '11111100'], [2, '1', '11000000'], [6, '1', '00000001']]);
+      const itens = JSON.stringify(inv.manifesto.itens);
+      expect(itens).not.toMatch(/tok-ficticio|erro bruto|client-id-|segredo-|[0-9a-f]{16,}/);
+      expect(JSON.stringify(inv)).not.toMatch(/tok-ficticio|erro bruto|client-id-|segredo-/);
+    });
+
+    test.each([
+      ['texto de ultimo_erro alterado (geração igual)', `UPDATE ${T} SET ultimo_erro = 'outro texto' WHERE id = 6`, [6]],
+      ['expiração do token alterada (geração igual)', `UPDATE ${T} SET access_token_expira_em = NOW() + interval '2 hours' WHERE id = 1`, [1]],
+      ['token regravado com o mesmo formato', `UPDATE ${T} SET access_token_cifrado = 'tok-ficticio-2' WHERE id = 1`, [1]]
+    ])('mudança só de metadado entre inventário e eliminação — %s → versao_alterada, nada alterado', async (_n, sql, ids) => {
+      const { manifesto } = await residuais.inventariar();
+      const geracoes = (await q(`SELECT id, credenciais_geracao FROM ${T} ORDER BY id`));
+      await sequelize.query(sql);
+      expect(await q(`SELECT id, credenciais_geracao FROM ${T} ORDER BY id`)).toEqual(geracoes); // a geração NÃO mudou
+      const antes = await todas();
+      const erro = await residuais.eliminarResiduos(OK(manifesto)).catch((e) => e);
+      expect(erro).toMatchObject({ codigo: 'MANIFESTO_DIVERGENTE' });
+      expect(erro.detalhes.versao_alterada).toEqual(ids);
+      expect(await todas()).toBe(antes);
+      expect(await auditorias()).toHaveLength(0);
+    });
+
+    test('VACUUM FREEZE entre inventário e eliminação não altera a versão (xmin preservado) e a eliminação segue exata', async () => {
+      const { manifesto } = await residuais.inventariar();
+      const versoes = await q(`SELECT id, xmin::text AS v FROM ${T} ORDER BY id`);
+      await sequelize.query(`VACUUM (FREEZE) ${T}`);
+      expect(await q(`SELECT id, xmin::text AS v FROM ${T} ORDER BY id`)).toEqual(versoes);
+      expect((await residuais.eliminarResiduos(OK(manifesto))).eliminadas).toEqual([1, 2, 6]);
+      expect((await linha(3)).client_id).toBe('client-id-3');
+    });
+
+    test.each([
+      ['trigger adicional habilitado na integração', [FUNCAO_EXTRA, `CREATE TRIGGER trg_extra AFTER UPDATE ON ${T} FOR EACH ROW EXECUTE PROCEDURE ${S}.fx_extra()`], 'trigger_adicional_integracao'],
+      ['trigger habilitado na auditoria', [FUNCAO_EXTRA, `CREATE TRIGGER trg_extra_aud BEFORE INSERT ON ${S}.tb_auditoria_seguranca FOR EACH ROW EXECUTE PROCEDURE ${S}.fx_extra()`], 'trigger_adicional_auditoria'],
+      ['RULE na integração', [`CREATE RULE r_extra AS ON UPDATE TO ${T} DO ALSO NOTIFY b22_extra`], 'regra_na_tabela'],
+      ['RULE na auditoria', [`CREATE RULE r_extra_aud AS ON INSERT TO ${S}.tb_auditoria_seguranca DO ALSO NOTIFY b22_extra`], 'regra_na_tabela'],
+      ['trigger da B2.2 desabilitado', [`ALTER TABLE ${T} DISABLE TRIGGER trg_fin_integracao_geracao`], 'trigger_geracao_ausente_ou_desabilitado'],
+      ['função da B2.2 com SECURITY DEFINER', [`ALTER FUNCTION ${S}.fn_fin_integracao_geracao() SECURITY DEFINER`], 'funcao_geracao_divergente']
+    ])('efeito colateral possível — %s → aborta antes de alterar', async (_n, ddls, problema) => {
+      for (const d of ddls) await sequelize.query(d);
+      const { manifesto } = await residuais.inventariar();
+      const antes = await todas();
+      const erro = await residuais.eliminarResiduos(OK(manifesto)).catch((e) => e);
+      expect(erro).toMatchObject({ codigo: 'EFEITO_COLATERAL_POSSIVEL' });
+      expect(erro.detalhes.problemas).toContain(problema);
+      expect(await todas()).toBe(antes);
+      expect(await auditorias()).toHaveLength(0);
+    });
+
+    test('session_replication_role = replica → aborta (triggers comuns não disparariam)', async () => {
+      const { manifesto } = await residuais.inventariar();
+      const antes = await todas();
+      const erro = await residuais.eliminarResiduos(OK(manifesto, {
+        _aposBloqueio: async (transaction) => { await sequelize.query("SET LOCAL session_replication_role = 'replica'", { transaction }); }
+      })).catch((e) => e);
+      expect(erro).toMatchObject({ codigo: 'EFEITO_COLATERAL_POSSIVEL' });
+      expect(erro.detalhes.problemas).toContain('session_replication_role');
+      expect(await todas()).toBe(antes);
+    });
+
+    test('trigger adicional DESABILITADO não impede (não dispara)', async () => {
+      await sequelize.query(FUNCAO_EXTRA);
+      await sequelize.query(`CREATE TRIGGER trg_extra AFTER UPDATE ON ${T} FOR EACH ROW EXECUTE PROCEDURE ${S}.fx_extra()`);
+      await sequelize.query(`ALTER TABLE ${T} DISABLE TRIGGER trg_extra`);
+      const { manifesto } = await residuais.inventariar();
+      expect((await residuais.eliminarResiduos(OK(manifesto))).eliminadas).toEqual([1, 2, 6]);
+    });
+
+    test.each([
+      ['ultimo_erro regravado depois do UPDATE', `UPDATE ${T} SET ultimo_erro = 'x' WHERE id = 1`, [1]],
+      ['linha reativada depois do UPDATE', `UPDATE ${T} SET ativo = true, client_id = 'c', client_secret_cifrado = 's', certificado_cifrado = 'x', chave_privada_cifrada = 'k' WHERE id = 1`, [1]],
+      ['auditoria apagada', `DELETE FROM ${S}.tb_auditoria_seguranca WHERE entidade_id = '2'`, [2]],
+      ['auditoria duplicada', `INSERT INTO ${S}.tb_auditoria_seguranca (id_usuario_ator, id_condominio, acao, entidade, entidade_id, detalhes, ip, created_at)
+         SELECT id_usuario_ator, id_condominio, acao, entidade, entidade_id, detalhes, ip, created_at FROM ${S}.tb_auditoria_seguranca WHERE entidade_id = '6'`, [6]],
+      ['auditoria com geração errada', `UPDATE ${S}.tb_auditoria_seguranca SET detalhes = replace(detalhes, '"geracao_eliminada" : "1"', '"geracao_eliminada" : "9"') WHERE entidade_id = '1'`, [1]],
+      ['auditoria com ator inventado', `UPDATE ${S}.tb_auditoria_seguranca SET id_usuario_ator = 20 WHERE entidade_id = '6'`, [6]]
+    ])('estado final divergente — %s → rollback integral', async (_n, sql, ids) => {
+      const { manifesto } = await residuais.inventariar();
+      const antes = await todas();
+      const erro = await residuais.eliminarResiduos(OK(manifesto, {
+        _aposAtualizar: async (transaction) => { await sequelize.query(sql, { transaction }); }
+      })).catch((e) => e);
+      expect(erro).toMatchObject({ codigo: 'ESTADO_FINAL_DIVERGENTE' });
+      expect(erro.detalhes.ids).toEqual(ids);
+      expect(await todas()).toBe(antes);
+      expect(await auditorias()).toHaveLength(0);
+    });
+
+    test('sucesso: estado final conferido (credenciais e metadados nulos, geração, auditoria única)', async () => {
+      const { manifesto } = await residuais.inventariar();
+      expect((await residuais.eliminarResiduos(OK(manifesto))).eliminadas).toEqual([1, 2, 6]);
+      expect((await linha(1)).credenciais_geracao).toBe('2'); // tinha credencial
+      expect((await linha(6)).credenciais_geracao).toBe('1'); // só metadado
+      expect((await auditorias()).map((a) => a.entidade_id)).toEqual(['1', '2', '6']);
+    });
+
+    describe('bloco SQL do DBeaver', () => {
+      async function executarBloco(manifestoTexto, { injetar = null, prefixo = null } = {}) {
+        let sql = bloco(SQL2, 'eliminacao').replace('/*MANIFESTO*/', manifestoTexto);
+        if (injetar) sql = sql.replace('-- [PONTO-DE-TESTE:apos-update]', injetar);
+        if (prefixo) sql = sql.replace('BEGIN;\n', `BEGIN;\n${prefixo}\n`);
+        return (await executarCliente(sql)).erro;
+      }
+      const manifestoTexto = async () => (await q(bloco(SQL2, 'manifesto').replace(/^--.*$/gm, '')))[0].manifesto;
+
+      test('sucesso com token e só-metadado; estado final e auditoria conferidos', async () => {
+        expect(await executarBloco(await manifestoTexto())).toBeNull();
+        for (const id of [1, 2, 6]) for (const col of CREDENCIAIS) expect((await linha(id))[col]).toBeNull();
+        expect((await linha(1)).credenciais_geracao).toBe('2');
+        expect((await linha(6)).credenciais_geracao).toBe('1');
+        expect((await auditorias()).map((a) => a.entidade_id)).toEqual(['1', '2', '6']);
+      });
+
+      test('mudança só de ultimo_erro depois do manifesto → divergência, nada alterado', async () => {
+        const m = await manifestoTexto();
+        await sequelize.query(`UPDATE ${T} SET ultimo_erro = 'outro texto' WHERE id = 6`);
+        const antes = await todas();
+        expect(String((await executarBloco(m)).message)).toMatch(/Manifesto divergente/);
+        expect(await todas()).toBe(antes);
+      });
+
+      test.each([
+        ['trigger adicional na integração', [FUNCAO_EXTRA, `CREATE TRIGGER trg_extra AFTER UPDATE ON ${T} FOR EACH ROW EXECUTE PROCEDURE ${S}.fx_extra()`], /trigger adicional habilitado na tabela de integração/],
+        ['trigger na auditoria', [FUNCAO_EXTRA, `CREATE TRIGGER trg_extra_aud BEFORE INSERT ON ${S}.tb_auditoria_seguranca FOR EACH ROW EXECUTE PROCEDURE ${S}.fx_extra()`], /trigger habilitado na tabela de auditoria/],
+        ['RULE', [`CREATE RULE r_extra AS ON UPDATE TO ${T} DO ALSO NOTIFY b22_extra`], /RULE/],
+        ['trigger da B2.2 desabilitado', [`ALTER TABLE ${T} DISABLE TRIGGER trg_fin_integracao_geracao`], /trg_fin_integracao_geracao ausente ou desabilitado/],
+        ['função adulterada preservando fragmentos', [`ALTER FUNCTION ${S}.fn_fin_integracao_geracao() SECURITY DEFINER`], /função fn_fin_integracao_geracao divergente/]
+      ])('efeito colateral possível — %s → RAISE, nada alterado', async (_n, ddls, msg) => {
+        for (const d of ddls) await sequelize.query(d);
+        const m = await manifestoTexto();
+        const antes = await todas();
+        expect(String((await executarBloco(m)).message)).toMatch(msg);
+        expect(await todas()).toBe(antes);
+        expect(await auditorias()).toHaveLength(0);
+      });
+
+      test('session_replication_role = replica → RAISE, nada alterado', async () => {
+        const m = await manifestoTexto();
+        const antes = await todas();
+        const erro = await executarBloco(m, { prefixo: "SET LOCAL session_replication_role = 'replica';" });
+        expect(String(erro.message)).toMatch(/session_replication_role = replica/);
+        expect(await todas()).toBe(antes);
+      });
+
+      test.each([
+        ['ultimo_erro regravado', `UPDATE "condominio-bh".tb_fin_integracao_bancaria SET ultimo_erro = 'x' WHERE id = 1;`],
+        ['auditoria apagada', `DELETE FROM "condominio-bh".tb_auditoria_seguranca WHERE entidade_id = '2';`],
+        ['auditoria com ator inventado', `UPDATE "condominio-bh".tb_auditoria_seguranca SET id_usuario_ator = 20 WHERE entidade_id = '6';`]
+      ])('estado final divergente — %s → RAISE, rollback integral', async (_n, injetar) => {
+        const m = await manifestoTexto();
+        const antes = await todas();
+        expect(String((await executarBloco(m, { injetar })).message)).toMatch(/Estado final divergente/);
+        expect(await todas()).toBe(antes);
+        expect(await auditorias()).toHaveLength(0);
+      });
+    });
+  });
+
+  describe('B2.2.3 — pré-checagem versionada (somente leitura)', () => {
+    const PRE = path.join(__dirname, '../../docs/seguranca/b2-2/precheck-producao-somente-leitura.sql');
+    const resumo = (resultados) => resultados.find((r) => r.fields && r.fields.some((f) => f.name === 'versao_ok')).rows[0];
+
+    test('antes da migration: roda sem erro, números esperados, nada alterado', async () => {
+      await recriarSchema({ comB22: false });
+      await inserir({ id: 1 });
+      await inserir({ id: 2, provider: 'bradesco', semCert: true });
+      await inserir({ id: 3, provider: 'santander' });
+      await inserir({ id: 4, ativo: false });
+      const antes = await todas();
+      const { erro, resultados } = await executarCliente(ler(PRE));
+      expect(erro).toBeNull();
+      expect(resumo(resultados)).toMatchObject({
+        versao_ok: true, eh_dono_ou_membro: true, schema_create: true, banco_temp: true, auditoria_existe: true, replication_role_origin: true,
+        colunas_b22_existentes: '0', checks_conflitantes: '0', triggers_existentes: '0', triggers_auditoria: '0', regras: '0',
+        ativo_nulo: '0', providers_invalidos: '1', incompativeis_ativas: '2', residuos: '1'
+      });
+      expect(await todas()).toBe(antes);
+    });
+
+    test('depois da migration: detecta colunas, CHECK e trigger da B2.2', async () => {
+      await recriarSchema();
+      await inserir({ id: 1 });
+      const { erro, resultados } = await executarCliente(ler(PRE));
+      expect(erro).toBeNull();
+      expect(resumo(resultados)).toMatchObject({ colunas_b22_existentes: '4', checks_conflitantes: '1', triggers_existentes: '1', incompativeis_ativas: '0' });
+    });
+
+    test('é somente leitura: uma escrita injetada é recusada (25006) e nada muda', async () => {
+      await recriarSchema({ comB22: false });
+      await inserir({ id: 1 });
+      const antes = await todas();
+      const sql = ler(PRE).replace("SET LOCAL lock_timeout = '2s';", `SET LOCAL lock_timeout = '2s';\nUPDATE ${T} SET multa_percentual = 9 WHERE id = 1;`);
+      const { erro } = await executarCliente(sql);
+      expect(erro && erro.code).toBe('25006');
+      expect(await todas()).toBe(antes);
     });
   });
 });

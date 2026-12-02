@@ -5,9 +5,9 @@
 // EQUIVALENTE ao SQL manual por construção: o UP executa exatamente o bloco
 // entre "BEGIN;" e "COMMIT;" da seção 2 de
 // src/database/sql/20261202000001-b2-2-eliminacao-credenciais.sql (o mesmo
-// arquivo usado na execução controlada pelo DBeaver) seguido do bloco
-// [BLOCO:verificacao] da seção 3. Um único comando de múltiplas instruções =
-// uma transação no PostgreSQL: se a verificação falhar, nada é aplicado.
+// arquivo usado na execução controlada pelo DBeaver). B2.2.3: esse trecho é
+// UM bloco DO que aplica o UP e executa a verificação estrutural completa
+// antes de terminar — se a verificação falhar, nada é aplicado.
 //
 // Idempotente; atualiza schemas das versões anteriores (cd5406a, 32fad49).
 // B2.2.2: confere a definição REAL de colunas, CHECK e trigger (não só a
@@ -37,6 +37,19 @@ function montarSqlUp() {
   return texto.slice(inicio + '\nBEGIN;'.length, fim);
 }
 
+/**
+ * Corpo ESPERADO da função fn_fin_integracao_geracao (texto exato entre $c$ e
+ * $c$ no UP). Fonte única usada também pela eliminação de resíduos para
+ * conferir a função antes de alterar dados.
+ */
+function corpoFuncaoGeracao() {
+  const up = montarSqlUp();
+  const ini = up.indexOf('/*CORPO*/$c$');
+  const fim = up.indexOf('$c$/*FIM-CORPO*/', ini);
+  if (ini < 0 || fim < 0) throw new Error(`Corpo da função não encontrado em ${ARQUIVO_SQL}.`);
+  return up.slice(ini + '/*CORPO*/$c$'.length, fim);
+}
+
 /** Bloco comentado "-- [BLOCO:nome]" ... "-- [FIM:nome]", sem o prefixo "-- " (usado nos testes). */
 function blocoComentado(nome) {
   const texto = _ler();
@@ -56,8 +69,7 @@ END $$;`;
 /** @type {import('sequelize-cli').Migration} */
 module.exports = {
   async up(queryInterface) {
-    await queryInterface.sequelize.query(`${montarSqlUp()}
-${blocoComentado('verificacao')}`);
+    await queryInterface.sequelize.query(montarSqlUp());
   },
 
   async down(queryInterface) {
@@ -65,6 +77,7 @@ ${blocoComentado('verificacao')}`);
   },
 
   _montarSqlUp: montarSqlUp,
+  _corpoFuncaoGeracao: corpoFuncaoGeracao,
   _blocoComentado: blocoComentado,
   _SQL_DOWN: SQL_DOWN
 };
