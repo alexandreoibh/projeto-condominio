@@ -405,6 +405,58 @@ Nenhuma dessas consultas retorna credenciais, tokens, certificados ou `ultimo_er
 
 ---
 
+## Anexo B: resultado da validação do backup e cópias de referência (02/12/2026)
+
+### Backup externo (`dump-neondb-202612020056`)
+| Item | Resultado |
+|---|---|
+| SHA-256 (antes e depois da validação) | `83235ce1eb5691a99edacce033f7f2610d225c4f3e4b3bd916deea485f16f07e` (inalterado) |
+| Formato e versões | CUSTOM, gzip (extensão `.sql` enganosa); pg_dump 18.7, servidor 18.7 |
+| TOC | 738 entradas: 733 listáveis mais 5 internas. Inclui 80 TABLE e 80 TABLE DATA, 69 SEQUENCE, 95 CONSTRAINT, 36 INDEX, 13 FK, 150 ACL, 2 SCHEMA (`condominio-bh`, `s-sitios`) e 1 TYPE. Nenhuma extensão, função, trigger, policy ou role |
+| Ambiente | cluster PostgreSQL 18.7 portátil e temporário, só em localhost, porta exclusiva; removido ao final |
+| Restauração | `--no-owner --no-privileges`: **6 erros**, todos por falta do schema `public` no arquivo (detalhes abaixo) |
+| Estrutura | 80 tabelas, 69 sequências, 95 PK/UNIQUE e 12 de 13 FKs, todas validadas; 131 índices válidos e aprovados no `amcheck` (`bt_index_check` com `heapallindexed`); nenhuma sequência atrás do maior id |
+| Estado anterior à B2.2.3 | confirmado: `client_id`, segredo, `ativo` e `provider` NOT NULL; sem colunas, CHECK, função ou trigger da B2.2 |
+
+Os 6 erros:
+1. **`"condominio-bh".tb_consumo_tipo`:** a coluna `tipo_cobranca` usa **`public.tipo_cobranca_enum`**, ausente do arquivo. Isso gerou 5 erros em cascata: tabela, sequência, default, dados e PK. Num diagnóstico local, com um enum de mesmos rótulos, as **7 linhas foram restauradas íntegras**.
+2. **FK `fk_fin_inadimplencia_receita`:** aponta para **`public.tb_fin_receitas`**, ausente do arquivo. `tb_fin_inadimplencia` tem 0 linhas, então nenhum dado é afetado.
+
+**Limitação formal registrada:** o backup externo é **parcial** (sem o schema `public`).
+- **A cópia completa de referência é o snapshot Neon `emorador-pre-b223-20261202`.** O operador o conferiu: 45,27 MB, sem expiração, branch production.
+- O backup externo cobre integralmente as tabelas alteradas pela B2.2.3 (`tb_fin_integracao_bancaria`, cobranças, receitas e auditoria).
+- Uma tentativa posterior de backup completo não gerou arquivo.
+- Itens no backlog (`docs/seguranca/backlog-seguranca.md`).
+
+### Linha de base (pré-checagem executada no banco restaurado)
+| Medida | Valor |
+|---|---|
+| Integrações | 1 no total; 0 ativas; 1 inativa (id 2, `inter`/`sandbox`, `status_conexao = erro`) |
+| Incompatíveis com o novo CHECK | 0 (ativas: 0) |
+| Providers inválidos / `ativo` nulo | 0 / 0 |
+| Resíduos | 1: id 2, com client_id, segredo, certificado, chave, token e `ultimo_erro` presentes |
+| Cobranças (`tb_fin_cobranca_bancaria`) | 48 = integração inativa (1 emitida, 4 erro, 4 paga) + sem integração vinculada (6 emitida, 7 erro, 26 paga) |
+| `tb_fin_receitas` | 281 |
+| `tb_auditoria_seguranca` | 1 |
+| `tb-usuarios` | 90 |
+| `tb_login_tentativa` | 8 |
+| `tb_webhook_bancario_log` | 0 |
+| `tb_fin_inadimplencia` | 0 |
+| Totais | `condominio-bh`: 70 tabelas / 4.387 linhas; `s-sitios`: 10 tabelas / 64 linhas |
+| Resumo da seção 10 | colunas B2.2 0, CHECK 0, triggers 0, `triggers_auditoria` 0, `regras` 0 |
+
+Na pré-checagem de produção, **as permissões (seção 8) são as que valem**. No banco local o usuário era superusuário, então a seção 8 local não serve de referência.
+
+### Critérios da etapa 2
+- [x] SHA-256 registrado e inalterado.
+- [x] Catálogo íntegro (738 entradas).
+- [x] Restauração das tabelas que a B2.2.3 altera, sem erro.
+- [x] Índices e constraints validados (`amcheck`).
+- [x] Cópia completa de referência: snapshot Neon.
+- [ ] Backup externo completo, com `public`: **pendente (backlog)**. Aceito como limitação pelo responsável pela implantação.
+
+---
+
 ## Registro da janela (preencher)
 | Etapa | Responsável | Início | Fim | Resultado | Evidência |
 |---|---|---|---|---|---|
