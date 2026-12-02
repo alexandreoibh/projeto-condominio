@@ -735,11 +735,12 @@ acesso direto desta estação antes da função, como já fazia antes do deploy.
 borda está no ar e que o firewall está ativo. **Não** prova o comportamento do backend, e o firewall não foi
 contornado. A validação funcional fica com os itens abaixo, pelo frontend/proxy autorizado.
 
-- [ ] Login e telas financeiras normais. (operador)
-- [ ] GET de integrações: 200 com `operacoes_bancarias_habilitadas: false`, `situacao` `inativa`, sem campos `credenciais_*` nem `access_token_*`; Conectar oculto. (operador)
-- [ ] Conectar (Inter, Itaú e Bradesco), testar, saldo e extrato: 503 `BANKING_DISABLED`. (operador)
-- [ ] `pos-migration-somente-leitura.sql`: continua `migracao_aprovada = true` (o deploy não altera dados). (operador)
-- [ ] Logs da Vercel por 30 minutos sem erros novos (o 500 conhecido da foto do usuário é exceção, E.2-4). (operador)
+- [x] Login e telas financeiras normais. **Conforme**: homologação funcional do e-Morador sobre o backend
+  `5526a03` concluída pelo operador em 02/12/2026; todas as funcionalidades testadas na aplicação funcionaram.
+- [ ] GET de integrações: 200 com `operacoes_bancarias_habilitadas: false`, `situacao` `inativa`, sem campos `credenciais_*` nem `access_token_*`; Conectar oculto. **Pendente (operador)**: falta evidência específica da resposta da API.
+- [ ] Conectar (Inter, Itaú e Bradesco), testar, saldo e extrato: 503 `BANKING_DISABLED`. **Pendente (operador)**.
+- [ ] `pos-migration-somente-leitura.sql`: continua `migracao_aprovada = true` (o deploy não altera dados). **Pendente (operador)**.
+- [ ] Logs da Vercel por 30 minutos sem erros novos (o 500 conhecido da foto do usuário é exceção, E.2-4). **Pendente (operador)**.
 - [ ] **Não** testar desativação (DELETE) em produção: ela elimina credenciais.
 
 ### E.5 Rollback do deploy
@@ -748,9 +749,45 @@ contornado. A validação funcional fica com os itens abaixo, pelo frontend/prox
 - **Nunca** voltar para deployments anteriores à B2.1.
 
 ### E.6 Etapas seguintes (cada uma com autorização própria)
-1. Publicação do frontend F2.2 (`e328de9a`), depois do backend validado.
-2. Homologação integrada (etapa 10).
-3. Credenciais residuais, id 2 (etapa 9).
+
+#### E.6.1 Concluir a homologação do backend `5526a03` (fecha o E.4)
+Tudo em produção, com o interruptor desligado e **sem** DELETE. O acesso é pelo e-Morador e pelo proxy
+autorizado: o Firewall da Vercel bloqueia o acesso direto, e isso não deve ser contornado.
+
+| # | Verificação | Como obter a evidência (sem exibir segredos) |
+|---|---|---|
+| H1 | GET de integrações | Tela de integrações aberta com as DevTools (aba Rede) ou log do proxy PHP: status 200, `operacoes_bancarias_habilitadas: false`, integração id 2 ausente ou `inativa`, **nenhuma** chave `credenciais_*`, `access_token_*`, `client_secret*`, `certificado*` ou `chave_privada*`; botão Conectar oculto |
+| H2 | Interruptor desligado | Se a tela permitir (ou por chamada do proxy com sessão de síndico ou admin): Conectar, testar, saldo e extrato → 503 `BANKING_DISABLED`, com a mensagem fixa do proxy. Se o botão estiver oculto e não houver caminho pela UI, registrar "não exercitável pela UI" e anexar o teste automatizado `tests/bankingGuard.test.js` como evidência |
+| H3 | Dados intactos | `pos-migration-somente-leitura.sql` (DBeaver, conexão SOMENTE LEITURA, Alt+X) → `migracao_aprovada = true`, ainda 48 cobranças (7/11/30) e id 2 inativa com resíduo preservado |
+| H4 | Logs | Vercel → Logs, do horário do deploy do `5526a03` em diante, por ≥ 30 min de uso: nenhum 500 além do conhecido da foto; nenhuma ocorrência de `23514`, `23502`, `42703`, `BANKING_` com status 5xx inesperado ou `FUNCTION_INVOCATION_FAILED` |
+| H5 | Histórico preservado | Boletos e cobranças já emitidos continuam consultáveis (item (P) da etapa 10) |
+
+Com H1–H5 conformes, o backend está **homologado**: marcar o E.4 e a etapa 7 do Registro da janela.
+Se algo falhar: Instant Rollback para o `95e7c7f` (E.5).
+
+#### E.6.2 Portão do frontend F2.2 (`e328de9a`), todos obrigatórios
+| # | Item |
+|---|---|
+| F1 | E.6.1 concluído (backend homologado) |
+| F2 | O pacote do frontend é exatamente o commit `e328de9a` (hash conferido no repositório do frontend, que não está nesta estação) |
+| F3 | Pendências de `contrato-api-bancaria-b2-2-3.md`, seção 6, todas presentes no `e328de9a`: mensagem de desativação sem "permanecem armazenadas"; `BANKING_CREDENTIALS_REVOKED`, `BANKING_OPERACAO_EM_ANDAMENTO` e `BANKING_REVOCATION_UNAVAILABLE` na tabela de mensagens fixas do proxy; Itaú exige certificado e chave juntos; texto de confirmação antes de desativar |
+| F4 | Backup do pacote atual do frontend na VPS, com hash anotado, para o rollback da etapa 8 |
+| F5 | Janela de publicação definida, com o backend estável (sem rollback pendente) |
+| F6 | Autorização expressa para publicar o frontend |
+
+#### E.6.3 Publicação e smoke do frontend
+1. Publicar o pacote F2.2 na VPS, conforme o procedimento do frontend.
+2. Smoke em produção só com os itens (P) da etapa 10: listagem com Conectar oculto; mensagem do 503
+   `BANKING_DISABLED`; `revogada` nunca exibido; nenhuma credencial, token ou texto bruto do banco em telas,
+   respostas do proxy ou logs do PHP; boletos e cobranças preservados.
+3. Rollback: pacote anterior da VPS (etapa 8). O backend B2.2.3 continua compatível com o frontend antigo.
+
+#### E.6.4 Depois, também com autorizações próprias
+1. Homologação integrada completa (etapa 10, itens sem (P)) no **ambiente de ensaio** (branch Neon + Preview
+   da Vercel + frontend de homologação), nunca em produção: DELETE, idempotência, 422/429, 404 de outro
+   condomínio, reconexão e Itaú.
+2. Credenciais residuais, id 2 (etapa 9).
+3. Reativação das operações bancárias (`BANKING_INTEGRATIONS_ENABLED`): decisão separada, fora da B2.2.3.
 
 ---
 
