@@ -716,6 +716,7 @@ Na Vercel: confirme o deployment de produção **Ready** no commit do HEAD publi
 | Vercel (operador) | deployment do `5526a03`, branch `main`, ambiente **Production**, status **Ready** |
 | Rollback disponível | deployment do `95e7c7f` (E.5) |
 | Fora desta publicação | frontend F2.2, etapa 9 (resíduos), novas migrations, `BANKING_INTEGRATIONS_ENABLED` |
+| Push de documentação (operador) | `main` `5526a03..c242a02`, só o runbook. Às 15:22: `origin/main` = `main` = `c242a02fc979ae4561e68ec88f818c87db6c2b86`, sem divergência; `src` e `scripts` = `6913bfe`; `git fsck` sem erros. O redeploy da Vercel publica o mesmo código |
 
 Estado atual de produção: backend **`5526a03`** (B2.2.3), schema B2.2.3, interruptor bancário **desligado**
 (`BANKING_INTEGRATIONS_ENABLED` inexistente) e resíduo id 2 **preservado**.
@@ -761,6 +762,23 @@ autorizado: o Firewall da Vercel bloqueia o acesso direto, e isso não deve ser 
 | H3 | Dados intactos | `pos-migration-somente-leitura.sql` (DBeaver, conexão SOMENTE LEITURA, Alt+X) → `migracao_aprovada = true`, ainda 48 cobranças (7/11/30) e id 2 inativa com resíduo preservado |
 | H4 | Logs | Vercel → Logs, do horário do deploy do `5526a03` em diante, por ≥ 30 min de uso: nenhum 500 além do conhecido da foto; nenhuma ocorrência de `23514`, `23502`, `42703`, `BANKING_` com status 5xx inesperado ou `FUNCTION_INVOCATION_FAILED` |
 | H5 | Histórico preservado | Boletos e cobranças já emitidos continuam consultáveis (item (P) da etapa 10) |
+
+Resultado esperado de H1 em produção: a listagem filtra `ativo = true` e a única integração (id 2) está
+inativa, então a resposta deve ser `data: []`, com `situacao` `inativa` e
+`operacoes_bancarias_habilitadas: false`. Os campos de cada item vêm de uma lista fixa
+(`_serializar` em `src/controllers/integracaoBancariaController.js`), sem colunas cifradas nem
+`credenciais_*`/`access_token_*`.
+
+Evidência automatizada (02/12/2026 15:2x, código = `6913bfe`, idêntico ao publicado): `npx jest`
+`tests/bankingGuard.test.js`, `bankingOperacoesHabilitadas`, `bankingSanitizacaoEstados`,
+`bankingContencao` e `bankingCodigosSigilo` → **130 aprovados, 0 falhas**. Cobrem:
+- o interruptor fail-closed, inclusive com a variável ausente;
+- o sinal `operacoes_bancarias_habilitadas` vindo só de `habilitado()`;
+- conectar, testar, saldo e extrato → 503 `BANKING_DISABLED` antes de qualquer processamento;
+- mensagens neutras, sem texto do banco;
+- listagem sem token → 401 e morador → 403.
+
+Isso sustenta H1 e H2 **no código**, mas não dispensa a evidência de produção de H1, H3, H4 e H5.
 
 Com H1–H5 conformes, o backend está **homologado**: marcar o E.4 e a etapa 7 do Registro da janela.
 Se algo falhar: Instant Rollback para o `95e7c7f` (E.5).
