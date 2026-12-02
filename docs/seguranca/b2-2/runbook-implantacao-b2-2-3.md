@@ -794,7 +794,7 @@ inativa, `erro`, geração 1). H3 segue **pendente** até essa conferência.
 | H2 | Botão Conectar oculto; mensagem "A integração bancária está temporariamente desativada" exibida. O 503 não é exercitável pela UI | **conforme**: UI em produção + 130 testes automatizados sobre o código publicado (acima) |
 | H3 | Execução das 15:23: `somente_leitura`, `colunas_ok`, `check_ok`, `trigger_ok`, `geracoes_iniciais_ok`, `integracoes_inalteradas`, `cobrancas_inalteradas`, `residuo_unico_preservado`, `sem_locks_nem_transacoes_longas` e **`migracao_aprovada` = true** | **aprovado**. O veredito embute os critérios de P2: 48 cobranças (7/11/30), uma única integração (id 2, inativa, `erro`, `updated_at` original), geração 1 e resíduo único preservado |
 | H4 | — | pendente (operador) |
-| H5 | — | pendente (operador) |
+| H5 | Consulta de boletos no e-Morador funcionando normalmente. O operador declara que **não** emitiu nem cancelou boletos durante a validação | **conforme** (homologação funcional dos boletos). Confirmação opcional pelos dados: reexecutar `pos-migration-somente-leitura.sql` **depois** do teste; `cobrancas_inalteradas = true` comprova 48 cobranças (7/11/30) sem emissão nem cancelamento |
 
 Consulta para fechar a ressalva de H1 (somente leitura, sem dados sensíveis):
 
