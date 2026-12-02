@@ -721,7 +721,8 @@ Na Vercel: confirme o deployment de produção **Ready** no commit do HEAD publi
 
 Estado atual de produção: backend B2.2.3 (deployment do **`c242a02`**, mesmo código do `5526a03`, `6913bfe`),
 schema B2.2.3, interruptor bancário **desligado** (`BANKING_INTEGRATIONS_ENABLED` inexistente) e resíduo id 2
-**preservado**. Homologação do backend **concluída** (E.6.1).
+**preservado**. Homologação do backend **concluída** (E.6.1). Frontend F2.2 (`e328de9a`) **publicado e
+homologado** em 02/12/2026 às 16:35:14 BRT (E.6.3).
 
 ### E.4 Smoke pós-deploy (interruptor desligado)
 Sondagem HTTP não destrutiva (02/12/2026 15:14, só GET, sem credenciais, sem POST/DELETE e sem acesso ao banco):
@@ -799,8 +800,8 @@ inativa, `erro`, geração 1). H3 segue **pendente** até essa conferência.
 
 **Homologação do backend B2.2.3 concluída em 02/12/2026**: H1, H2, H3 e H5 conformes; H4 conforme com a
 ressalva temporal acima. Exceções aceitas pelo operador: E.2-1 (duração da migration não aferida),
-E.2-4 (500 conhecido do avatar) e H4 (janela de logs sem horários transcritos). O frontend F2.2 continua
-congelado até autorização expressa (E.6.2).
+E.2-4 (500 conhecido do avatar) e H4 (janela de logs sem horários transcritos). O frontend F2.2 ficou
+congelado até autorização expressa (E.6.2) e foi publicado depois, às 16:35 (E.6.3).
 
 Consulta usada para fechar a ressalva de H1 (somente leitura, sem dados sensíveis):
 
@@ -837,9 +838,9 @@ Pacotes (pasta local de implantação, fora do repositório), conferidos em 02/1
 | A2 | Pacote `e328de9a`: hash do `.tar.gz` = `.sha256`; os 3 arquivos conferem com `SHA256SUMS`; `php -l` sem erros (PHP 8.2 local) | **conforme** (02/12/2026) |
 | A3 | Seção 6 do contrato presente no pacote: sem "permanecem armazenadas"; `BANKING_MSG_CREDENCIAIS_ELIMINADAS` com o texto do contrato; `BANKING_CREDENTIALS_REVOKED`, `BANKING_OPERACAO_EM_ANDAMENTO` e `BANKING_REVOCATION_UNAVAILABLE` mapeados; Itaú exige certificado e chave juntos (`MSG_PAR_CERTIFICADO`); confirmação neutra antes de desativar (`MSG_CONFIRMA_DESATIVACAO`); Conectar só com `operacoes_bancarias_habilitadas === true`; mensagem `BANKING_DISABLED` igual à vista no H2 | **conforme** (inspeção do pacote) |
 | A4 | Pacote de rollback `f430fdbb`: hash do `.tar.gz` e dos 3 arquivos conferidos; `php -l` sem erros | **conforme** (02/12/2026) |
-| A5 | No repositório do frontend (branch `security/banking-f2-2`): o commit `e328de9a` gera exatamente os 3 arquivos do pacote (`git show e328de9a:<arquivo> \| sha256sum`) | pendente (operador) |
-| A6 | Janela de publicação definida, backend estável (sem rollback pendente) | pendente (operador) |
-| A7 | Autorização expressa para publicar o frontend | pendente |
+| A5 | No repositório do frontend (branch `security/banking-f2-2`): o commit `e328de9a` gera exatamente os 3 arquivos do pacote (`git show e328de9a:<arquivo> \| sha256sum`) | **conforme** (02/12/2026): o tar contém exatamente 3 entradas, sem prefixo; os 3 arquivos extraídos são idênticos byte a byte ao `git show e328de9a:<arquivo>`, e os 3 do rollback ao `git show f430fdbb:<arquivo>`; só LF; `php -l` sem erros |
+| A6 | Janela de publicação definida, backend estável (sem rollback pendente) | **conforme**: janela de 02/12/2026, 16:34 a 16:35 BRT; backend `c242a02` estável |
+| A7 | Autorização expressa para publicar o frontend | **recebida**; publicação executada pelo operador |
 
 **B. Na VPS, antes de publicar (sem alterar nada além do backup)**
 1. Enviar os dois `.tar.gz` e os dois `.sha256` para uma pasta de trabalho fora da raiz pública e rodar
@@ -874,6 +875,43 @@ Pacotes (pasta local de implantação, fora do repositório), conferidos em 02/1
 **F. Fora desta publicação:** etapa 10 completa (só no ambiente de ensaio), etapa 9 (resíduos) e
 `BANKING_INTEGRATIONS_ENABLED`.
 
+#### E.6.3 Publicação e homologação do frontend F2.2 (02/12/2026): CONCLUÍDA
+Executada pelo operador na VPS, sobre a raiz pública do frontend (`public_html` da conta). Resultados
+informados pelo operador:
+
+| Item | Resultado |
+|---|---|
+| Commit publicado | `e328de9a` (branch `security/banking-f2-2`); versão anterior e rollback: `f430fdbb` |
+| Conclusão | 02/12/2026, **16:35:14 BRT**; código de saída 0 |
+| Backup (B3) | pasta `backup-f22-20261202-163423`, na pasta da conta, **fora** da raiz pública; backup independente e teste de recuperação OK |
+| B1: SHA-256 dos dois pacotes | OK |
+| SHA-256 dos 6 arquivos extraídos (3 de publicação e 3 de rollback) | OK |
+| B4: `php -l` com o PHP 8.3 da VPS | OK |
+| C1: publicação dos 3 arquivos | OK; permissões `0644`, dono `root` e grupo da conta preservados |
+| C2: SHA-256 pós-publicação | OK, igual à coluna `e328de9a` |
+| D: homologação funcional | **13/13 aprovados**: suspensão bancária, controle de acesso, consultas locais, multa e juros, histórico financeiro, cobranças, aba Network, exposição de credenciais e erros PHP |
+
+**Evidências complementares** (informadas pelo operador depois do relatório):
+
+| Item | Resultado |
+|---|---|
+| B2: produção anterior × `f430fdbb` | **conforme** em 02/12/2026, **16:34:23 BRT**: `banking-proxy.php` = `fdcc9573f5ca51f9661770e4e7fc7e6cc66cb99752136eca4d71ae82f6c353b6`; `banco-inter.php` = `104569b15bb32d8d96a3c7c2ee7514713e1eea051f52c0555b3c937a403f1905`; view de integrações = `c8e6888c161d89bdc176d7719f8df7c7c40f82dbb4ee705a9b97174bf4aa1829`, iguais à coluna `f430fdbb`. Conferência **repetida** imediatamente antes da publicação (16:35:14), também conforme |
+| B3: backup | os 3 arquivos recuperados do backup passaram na validação SHA-256 |
+| C3: OPcache | **nenhuma** recarga manual do PHP ou do OPcache e nenhuma reinicialização de serviço durante a publicação. A homologação funcional (13/13) foi feita depois da publicação. **Versão servida validada** em 02/12/2026, **17:56 BRT**: o código-fonte da tela de integrações em produção traz, na linha 771, o trecho exclusivo do `e328de9a` "Se o servidor eliminar as credenciais, isso será confirmado após a desativação." (ausente no `f430fdbb` e no `ef413ec6`). A página serve a versão nova; **não é necessária** recarga preventiva do PHP ou do OPcache |
+| D: janelas de log | **ressalva mantida**: início e fim das janelas de 30 min do log do PHP e dos Runtime Logs da Vercel **não foram transcritos**. Nenhum horário é registrado além dos informados |
+
+Observação sobre o C3: os 13 testes cobrem o estado bloqueado, em que a versão anterior e a nova se comportam
+de forma igual na tela. Por isso, a versão servida foi conferida à parte pelo código-fonte da página (Ctrl+U),
+sem recarga, sem DELETE e sem acesso à VPS: **conforme** às 17:56 (linha C3 acima).
+
+**Rollback disponível:** o backup `backup-f22-20261202-163423` (estado exato anterior) ou o pacote
+`emorador-rollback-f430fdbb.tar.gz`, pelo procedimento E. Os pacotes de publicação e rollback ficam
+preservados na pasta local de implantação.
+
+**Estado de produção depois do E.6.3:** backend B2.2.3 (`c242a02`), frontend F2.2 (`e328de9a`), schema
+B2.2.3, interruptor bancário **desligado**, resíduo id 2 **preservado**, crons inalterados. Nenhuma
+desativação (DELETE) foi executada.
+
 #### E.6.4 Depois, também com autorizações próprias
 1. Homologação integrada completa (etapa 10, itens sem (P)) no **ambiente de ensaio** (branch Neon + Preview
    da Vercel + frontend de homologação), nunca em produção: DELETE, idempotência, 422/429, 404 de outro
@@ -893,5 +931,6 @@ Pacotes (pasta local de implantação, fora do repositório), conferidos em 02/1
 | 5 Migration | operador | 02/12 | 02/12 | sucesso; verificação embutida OK | Anexo E.1 |
 | 6 Pós-migration | operador | 02/12 | 02/12 | `migracao_aprovada = true`; SequelizeMeta reconciliado | Anexo E.1 |
 | 7 Deploy | operador | 02/12 14:54 | 02/12 | `5526a03` Ready em Production; redeploy `c242a02` (docs); **homologado** (H1–H5; ressalva temporal em H4) | E.3, E.4, E.6.1 |
+| 7 Frontend F2.2 | operador | 02/12 16:34 | 02/12 16:35:14 | `e328de9a` publicado na VPS; hashes pós-publicação OK; **homologado** (13/13) | E.6.2, E.6.3 |
 | 9 Resíduos | | | | | |
 | 10 Homologação | | | | | |
