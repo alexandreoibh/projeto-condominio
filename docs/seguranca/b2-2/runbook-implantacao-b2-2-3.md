@@ -787,6 +787,24 @@ veredito P3 e ROLLBACK), **0 registros alterados** e **295 ms**. **Veredito aind
 registrar a linha P3 (`migracao_aprovada` e os 9 indicadores) e os números de P2 (48 cobranças 7/11/30; id 2
 inativa, `erro`, geração 1). H3 segue **pendente** até essa conferência.
 
+#### Resultados de H1–H5 (operador, 02/12/2026)
+| # | Resultado | Situação |
+|---|---|---|
+| H1 | Chrome DevTools, requisição `integracoes-financeiras.php` (proxy): HTTP 200 `{"data":[],"situacao":"sem_integracao","operacoes_bancarias_habilitadas":false}`; nenhum campo sensível | **conforme** na forma, no sigilo e no sinal. `sem_integracao` é o valor do contrato para um condomínio **sem nenhuma linha** em `tb_fin_integracao_bancaria` (`situacaoBancaria.js`). Se o condomínio do teste tivesse a integração id 2 (inativa), o esperado seria `inativa`. **Confirmar** que o condomínio consultado não é o `id_condominio` da id 2 (consulta abaixo) |
+| H2 | Botão Conectar oculto; mensagem "A integração bancária está temporariamente desativada" exibida. O 503 não é exercitável pela UI | **conforme**: UI em produção + 130 testes automatizados sobre o código publicado (acima) |
+| H3 | Execução das 15:23: `somente_leitura`, `colunas_ok`, `check_ok`, `trigger_ok`, `geracoes_iniciais_ok`, `integracoes_inalteradas`, `cobrancas_inalteradas`, `residuo_unico_preservado`, `sem_locks_nem_transacoes_longas` e **`migracao_aprovada` = true** | **aprovado**. O veredito embute os critérios de P2: 48 cobranças (7/11/30), uma única integração (id 2, inativa, `erro`, `updated_at` original), geração 1 e resíduo único preservado |
+| H4 | — | pendente (operador) |
+| H5 | — | pendente (operador) |
+
+Consulta para fechar a ressalva de H1 (somente leitura, sem dados sensíveis):
+
+```sql
+BEGIN; SET TRANSACTION READ ONLY;
+SELECT id, id_condominio, ativo FROM "condominio-bh".tb_fin_integracao_bancaria ORDER BY id;
+ROLLBACK;
+```
+Se `id_condominio` for diferente do condomínio usado no teste, H1 fica conforme sem ressalva.
+
 Com H1–H5 conformes, o backend está **homologado**: marcar o E.4 e a etapa 7 do Registro da janela.
 Se algo falhar: Instant Rollback para o `95e7c7f` (E.5).
 
