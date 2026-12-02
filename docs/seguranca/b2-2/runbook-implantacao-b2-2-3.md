@@ -717,6 +717,7 @@ Na Vercel: confirme o deployment de produção **Ready** no commit do HEAD publi
 | Rollback disponível | deployment do `95e7c7f` (E.5) |
 | Fora desta publicação | frontend F2.2, etapa 9 (resíduos), novas migrations, `BANKING_INTEGRATIONS_ENABLED` |
 | Push de documentação (operador) | `main` `5526a03..c242a02`, só o runbook. Às 15:22: `origin/main` = `main` = `c242a02fc979ae4561e68ec88f818c87db6c2b86`, sem divergência; `src` e `scripts` = `6913bfe`; `git fsck` sem erros. O redeploy da Vercel publica o mesmo código |
+| Vercel (operador), redeploy da documentação | deployment do `c242a02`, branch `main`, ambiente **Production**, status **Ready**, build de 22 s. É o deployment atual de produção, com o mesmo código do `5526a03` (`6913bfe`) |
 
 Estado atual de produção: backend **`5526a03`** (B2.2.3), schema B2.2.3, interruptor bancário **desligado**
 (`BANKING_INTEGRATIONS_ENABLED` inexistente) e resíduo id 2 **preservado**.
@@ -779,6 +780,12 @@ Evidência automatizada (02/12/2026 15:2x, código = `6913bfe`, idêntico ao pub
 - listagem sem token → 401 e morador → 403.
 
 Isso sustenta H1 e H2 **no código**, mas não dispensa a evidência de produção de H1, H3, H4 e H5.
+
+Execução de H3 (operador, 02/12/2026 15:23): `pos-migration-somente-leitura.sql` reexecutado em produção,
+**11 instruções** (bate com o script: BEGIN, SET TRANSACTION, 2 SET LOCAL, 3 consultas P1, 2 consultas P2,
+veredito P3 e ROLLBACK), **0 registros alterados** e **295 ms**. **Veredito ainda não conferido**: falta
+registrar a linha P3 (`migracao_aprovada` e os 9 indicadores) e os números de P2 (48 cobranças 7/11/30; id 2
+inativa, `erro`, geração 1). H3 segue **pendente** até essa conferência.
 
 Com H1–H5 conformes, o backend está **homologado**: marcar o E.4 e a etapa 7 do Registro da janela.
 Se algo falhar: Instant Rollback para o `95e7c7f` (E.5).
