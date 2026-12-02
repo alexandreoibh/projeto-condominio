@@ -766,7 +766,7 @@ autorizado: o Firewall da Vercel bloqueia o acesso direto, e isso não deve ser 
 Resultado esperado de H1 em produção: a listagem filtra `ativo = true` e a única integração (id 2) está
 inativa, então a resposta deve ser `data: []`, com `situacao` `inativa` e
 `operacoes_bancarias_habilitadas: false`. Os campos de cada item vêm de uma lista fixa
-(`_serializar` em `src/controllers/integracaoBancariaController.js`), sem colunas cifradas nem
+(`_serializar` no controller `integracaoBancariaController.js`), sem colunas cifradas nem
 `credenciais_*`/`access_token_*`.
 
 Evidência automatizada (02/12/2026 15:2x, código = `6913bfe`, idêntico ao publicado): `npx jest`
