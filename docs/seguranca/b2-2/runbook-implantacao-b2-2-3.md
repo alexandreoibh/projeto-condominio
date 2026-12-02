@@ -213,6 +213,8 @@ Resumo na seção 10 (última aba) e nas seções de detalhe.
 ---
 
 ## 4B. Ensaio da migration numa branch temporária do Neon
+
+> **DISPENSADO por decisão do responsável pela implantação (02/12/2026).** A decisão e os riscos estão registrados no **Anexo D**. O procedimento fica abaixo como referência e para uso futuro.
 **Objetivo:** executar a migration exatamente como será feita em produção, sobre uma cópia dos dados de produção de agora, e medir o resultado.
 - **Escopo:** só banco de dados. Nenhum backend é conectado à branch, então não há comunicação com APIs bancárias.
 - **Riscos:** a branch contém dados reais (incluindo credenciais cifradas). Restrinja o acesso e apague-a ao final.
@@ -564,6 +566,51 @@ Executada pelo operador no DBeaver, em conexão somente leitura, com o arquivo `
 **Dispensáveis nesta fase** (já cobertas pela seção 10 ou relevantes só para etapas posteriores):
 - seções 2.1, 3.x e 9.1 (cobertas por `colunas_b22_existentes`, `checks_conflitantes` e `triggers_existentes`);
 - seções 8.2 e 8.4: exigidas **antes da etapa 9** (resíduos) e da etapa 7, não da migration.
+
+---
+
+## Anexo D: decisão de dispensar o ensaio (etapa 4B) e portão final antes da migration
+
+### Decisão (02/12/2026)
+O responsável pela implantação **dispensou o ensaio isolado da migration** numa branch temporária do Neon e decidiu seguir diretamente para a preparação da migration em produção. A decisão se apoia em:
+- snapshot completo do Neon `emorador-pre-b223-20261202`, sem expiração;
+- backup externo validado em ambiente isolado (parcial, sem o schema `public`; ver Anexo B);
+- pré-checagem de produção favorável (Anexo C);
+- migration testada em PostgreSQL 18 real nas suítes automatizadas (instalação do zero, atualização de versões anteriores, adulterações, idempotência e atomicidade).
+
+### Riscos aceitos e mitigação
+| Risco | Mitigação |
+|---|---|
+| Primeira execução da migration no ambiente Neon real (comportamento específico da plataforma, como permissão para tabela temporária ou criar função) | a pré-checagem mede `eh_dono_ou_membro`, `schema_create` e `banco_temp`; o bloco `DO` é **atômico**: qualquer erro desfaz tudo, sem estado parcial |
+| Interpretação do script pelo DBeaver (divisão por linhas em branco, parâmetros) | executar **só a seleção** do bloco `DO` com Ctrl+Enter; preferências da etapa 3; um erro de sintaxe não aplica nada |
+| Espera por lock na tabela de integração | `lock_timeout` de 5 s dentro do bloco; reavaliar locks e transações longas imediatamente antes |
+| Diferença entre o estado real e o testado | a verificação estrutural roda **dentro** do bloco antes de concluir; divergência = nada aplicado |
+| Necessidade de voltar ao estado anterior | o schema novo é compatível com o backend `95e7c7f` (não é preciso reverter); restaurar o snapshot é só para desastre, num branch novo (ver etapa 8) |
+| Sem ensaio da reconciliação do `SequelizeMeta` | o bloco é idempotente e só registra (ou informa a ausência); executado depois da migration |
+
+### Portão final (imediatamente antes da migration)
+Executar a pré-checagem **uma vez** (conexão somente leitura, Alt+X) e enviar só:
+1. **Seção 10** (linha completa, 15 valores). Esperado:
+   - `versao_ok`, `eh_dono_ou_membro`, `schema_create`, `banco_temp`, `auditoria_existe` e `replication_role_origin` = true;
+   - `triggers_auditoria`, `regras`, `colunas_b22_existentes`, `checks_conflitantes`, `triggers_existentes`, `ativo_nulo`, `providers_invalidos` e `incompativeis_ativas` = 0;
+   - `residuos` = 1.
+2. **Seção 7.2** (uma linha): id 2, as seis flags presentes e `updated_at` = 2026-11-25 11:47:54-03.
+3. **Seções 9.3 e 9.4:** 0 linhas (sem locks na tabela e sem transação aberta há mais de 1 min).
+
+Conferências do operador:
+- **snapshot** `emorador-pre-b223-20261202` disponível no console Neon (status pronto, sem expiração);
+- **SHA-256** do arquivo da migration extraído do commit = `2534097efd74da091fbc6c91e9303beb0b34e527bed4f01cd59c9a5d61004684`.
+
+**SIGA** somente com os itens 1 a 3 conforme, as duas conferências feitas e a **autorização final expressa** para alterar produção.
+
+### Recuperação em caso de falha
+| Situação | Ação |
+|---|---|
+| Erro na execução do bloco `DO` | nada foi aplicado (atômico). Conferir com a pré-checagem (`colunas_b22_existentes = 0`), registrar a mensagem e **parar** para análise. Não repetir às cegas |
+| `55P03` (lock) | nada foi aplicado. Reavaliar as seções 9.3 e 9.4 e tentar de novo em outro momento |
+| Migration aplicada, mas a verificação posterior diverge | **não reverter o schema** (compatível com o `95e7c7f`; o `down` é não destrutivo). Registrar e analisar |
+| Problema grave na aplicação depois da migration | o backend em produção (`95e7c7f`) continua compatível. Avaliar logs (23514, 23502, 42703) |
+| Desastre (corrupção ou perda de dados) | restaurar o snapshot `emorador-pre-b223-20261202` num **branch novo**, validar e só então trocar a conexão. Perde as escritas posteriores à criação do snapshot e exige decisão própria |
 
 ---
 
