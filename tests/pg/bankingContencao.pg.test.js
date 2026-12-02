@@ -31,7 +31,8 @@ descrever('contenção bancária em PostgreSQL real', () => {
     await sequelize.query(`CREATE SCHEMA ${S}`);
     for (const m of ['20260914000001-create-tb-fin-integracao-bancaria', '20260914000003-create-tb-fin-cobranca-bancaria',
       '20260915000002-alter-tb-fin-cobranca-bancaria-id-integracao-nullable', '20260929000001-alter-tb-fin-cobranca-bancaria-add-pagador',
-      '20260929000002-alter-tb-fin-integracao-bancaria-add-multa-juros']) {
+      '20260929000002-alter-tb-fin-integracao-bancaria-add-multa-juros',
+      '20261202000001-b2-2-eliminacao-credenciais']) { // B2.2.1: geração das credenciais (exigida pelo fluxo de token)
       await require(`../../src/database/migrations/${m}`).up({ sequelize });
     }
     // B2.1.2: o cancelamento confere a receita no condomínio (tabela mínima para o teste).

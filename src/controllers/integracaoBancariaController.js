@@ -247,6 +247,10 @@ class IntegracaoBancariaController {
       // (diferente do Inter, onde é sempre obrigatório) — por ora, opcional.
       const arquivoCertificado = req.files?.certificado?.[0];
       const arquivoChave = req.files?.chave_privada?.[0];
+      // B2.2.1: certificado e chave formam PAR (mesma regra do CHECK do banco).
+      if (Boolean(arquivoCertificado) !== Boolean(arquivoChave)) {
+        return res.status(422).json({ message: 'Envie o certificado e a chave privada juntos, ou nenhum dos dois.' });
+      }
       const certificadoBase64 = arquivoCertificado ? arquivoCertificado.buffer.toString('base64') : null;
       const chavePrivadaBase64 = arquivoChave ? arquivoChave.buffer.toString('base64') : null;
 
@@ -669,7 +673,7 @@ class IntegracaoBancariaController {
 
       // B2.2: desativação + eliminação das credenciais numa única transação
       // (local: não depende do interruptor; nada é decifrado).
-      const resultado = await revogarIntegracao({ id, idCondominio: req.id_condominio });
+      const resultado = await revogarIntegracao({ id, idCondominio: req.id_condominio, idUsuario: req.idcliente });
       if (!resultado.encontrada) return res.status(404).json({ message: 'Integração não encontrada.' });
 
       // Depois do commit (registrarAuditoria não participa de transação). Sem valores sensíveis.

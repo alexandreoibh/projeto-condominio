@@ -50,18 +50,29 @@ function exigirIntegracaoAtiva(credencial) {
   }
 }
 
-// B2.2: credenciais completas — MESMA regra do CHECK
-// ck_fin_integracao_ativa_credenciais (migration 20261202000001). Integração
-// revogada (credenciais eliminadas) ou incompleta nunca opera; nada é decifrado.
-function _presente(v) {
-  return v !== null && v !== undefined && String(v) !== '';
+// B2.2 / B2.2.1: credenciais completas — MESMA regra do CHECK
+// ck_fin_integracao_ativa_credenciais (migration 20261202000001, versão
+// 'b2.2.1'): valor presente com ao menos um caractere fora de [:space:] do
+// POSIX (espaço, \t, \n, \r, \f, \v) — vazio ou só espaços não conta. Itaú:
+// certificado e chave opcionais, mas em PAR. Provider ausente/desconhecido
+// exige certificado e chave. Integração revogada ou incompleta nunca opera.
+const COM_CONTEUDO = /[^ \t\n\r\f\v]/;
+
+function _temConteudo(v) {
+  return v !== null && v !== undefined && COM_CONTEUDO.test(String(v));
 }
 
 function credenciaisCompletas(linha) {
   if (!linha || typeof linha !== 'object') return false;
-  if (!_presente(linha.client_id) || !_presente(linha.client_secret_cifrado)) return false;
-  if (linha.provider === 'itau') return true; // certificado opcional no Itaú
-  return _presente(linha.certificado_cifrado) && _presente(linha.chave_privada_cifrada);
+  if (!_temConteudo(linha.client_id) || !_temConteudo(linha.client_secret_cifrado)) return false;
+  const temCert = _temConteudo(linha.certificado_cifrado);
+  const temChave = _temConteudo(linha.chave_privada_cifrada);
+  if (linha.provider === 'itau') {
+    const semNenhum = (linha.certificado_cifrado === null || linha.certificado_cifrado === undefined)
+      && (linha.chave_privada_cifrada === null || linha.chave_privada_cifrada === undefined);
+    return semNenhum || (temCert && temChave);
+  }
+  return temCert && temChave;
 }
 
 function exigirCredenciaisCompletas(linha) {

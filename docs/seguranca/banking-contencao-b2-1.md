@@ -425,7 +425,7 @@ Conclusão: compatível.
   - Código em produção (95e7c7f) com o schema novo: compatível. Testado: a desativação antiga só grava `ativo = false`; a conexão antiga grava tudo.
   - Código B2.2 com o schema antigo: a desativação dá 503 e nada é alterado (fail closed).
 - **`VALIDATE CONSTRAINT`:** passo separado e opcional, depois de conferir que nenhuma linha ativa está incompleta (seção 1 do SQL).
-- **`down`:** remove o CHECK e a coluna. O NOT NULL só volta se não houver NULL. **Credenciais eliminadas não são recuperadas pelo rollback.**
+- **`down`:** ~~remove o CHECK e a coluna~~ **substituído na B2.2.1**: o `down` passou a ser não destrutivo (veja a seção B2.2.1). **Credenciais eliminadas não são recuperadas por nenhum rollback.**
 
 ## Credenciais residuais (integrações desativadas antes da B2.2)
 - Script `scripts/seguranca/b2-2-credenciais-residuais.js`:
@@ -463,3 +463,97 @@ Conclusão: compatível.
   - corrida com a renovação de token; objeto antigo em memória;
   - schema antigo: 503;
   - script de resíduos: inventário, recusa sem confirmação, eliminação só das inativas e `somenteInativa`.
+
+# B2.2.1 — Revisão complementar da B2.2
+
+A migration `20261202000001` foi **alterada no próprio arquivo**, porque a B2.2 nunca foi aplicada em nenhum banco real. Ela continua idempotente e atualiza um schema que tenha recebido a versão `cd5406a`.
+
+## CHECK `ck_fin_integracao_ativa_credenciais` (versão `b2.2.1`)
+```
+ativo IS FALSE
+  OR COALESCE(
+       client_id ~ '[^[:space:]]'
+       AND client_secret_cifrado ~ '[^[:space:]]'
+       AND CASE WHEN provider = 'itau'
+                THEN (certificado_cifrado IS NULL AND chave_privada_cifrada IS NULL)
+                     OR (certificado_cifrado ~ '[^[:space:]]' AND chave_privada_cifrada ~ '[^[:space:]]')
+                ELSE certificado_cifrado ~ '[^[:space:]]' AND chave_privada_cifrada ~ '[^[:space:]]'
+           END,
+     false)
+```
+- **NULL:** em PostgreSQL, um CHECK que resulta em NULL **passa**. Por isso a expressão nunca resulta em NULL:
+  - `ativo` NULL não satisfaz `IS FALSE`, então a linha precisa ter credenciais;
+  - `provider` NULL cai no ELSE (exige certificado e chave; não herda a exceção do Itaú);
+  - qualquer NULL nas credenciais vira `false` pelo COALESCE.
+- **Vazio e espaços:** `[^[:space:]]` exige ao menos um caractere fora de espaço, `\t`, `\n`, `\r`, `\f` e `\v`. Os tipos reais são `client_id VARCHAR(255)` e as demais colunas `TEXT`; os dois aceitam regex.
+- **Itaú:** certificado e chave são opcionais, mas formam par. `conectarItau` responde 422 se vier só um dos dois arquivos.
+- **Versão da constraint:** é criada `NOT VALID`, com `COMMENT ... IS 'b2.2.1'` como marcador. O `up` só a recria (DROP e ADD na mesma transação) quando o marcador é outro.
+- **JS:** `bankingGuard.credenciaisCompletas` aplica a mesma regra.
+  - A matriz `tests/helpers/matrizCredenciais.js` (23 casos) roda contra o JS e contra o CHECK real; a expressão é avaliada direto e também por INSERT.
+  - Um espaço não-ASCII (NBSP) conta como conteúdo nos dois lados.
+- **Pré-checagem:** o SQL tem o mesmo texto da regra (marcado com `/*REGRA*/`), e um teste confere que é idêntico.
+
+## Geração das credenciais (concorrência entre instâncias)
+- **Colunas:**
+  - `credenciais_geracao BIGINT NOT NULL DEFAULT 1`;
+  - `access_token_geracao BIGINT`;
+  - `credenciais_eliminadas_por INTEGER` (quem revogou, gravado na mesma transação).
+- **Trigger `trg_fin_integracao_geracao`** (`BEFORE UPDATE`):
+  - ignora qualquer valor de geração enviado pela aplicação;
+  - quando mudam credenciais ou `ativo`, soma 1 à geração e zera o token persistido;
+  - vale para qualquer versão do código e qualquer instância, inclusive o código anterior.
+- **`shared/tokenBancario.obterAccessTokenSeguro`:** lógica única dos três clientes.
+  - Relê a linha e exige que esteja ativa, com credenciais completas e com geração presente (sem a migration, falha fechada).
+  - Recusa um objeto de credencial de **outra geração**, ou seja, uma cópia antiga em memória.
+  - O cache L1 só vale para a mesma geração e para o mesmo cifrado.
+  - O token do banco só vale se `access_token_geracao = credenciais_geracao`; um token gravado por código antigo, sem geração, é ignorado.
+  - A gravação do token é condicional: `WHERE id AND ativo = true AND credenciais_geracao = :geracao`. Se houver revogação e reconexão durante o OAuth, o token antigo é descartado mesmo com `ativo = true`.
+  - Sempre decifra da linha relida.
+
+## Credenciais residuais por manifesto
+- **Script:**
+  - o inventário gera um manifesto `{ versao, itens: [{ id, geracao }], assinatura }` (sha256 da forma canônica);
+  - a eliminação exige o arquivo, a assinatura aprovada, a frase de confirmação e o host;
+  - **uma transação para o conjunto**:
+    1. trava os resíduos atuais e os ids do manifesto;
+    2. exige igualdade exata de `(id, geracao)`, com todas as linhas inativas e com credenciais;
+    3. elimina e confere o `RETURNING` (ids exatos e geração +1).
+  - Qualquer divergência (resíduo fora do manifesto, ausente, reativado, geração alterada, sem credenciais, retorno divergente) causa **rollback integral**, e o relatório mostra só os ids.
+- **SQL do DBeaver:**
+  1. o bloco 1 gera o manifesto `(id,geracao),...`;
+  2. o bloco 2 roda em transação: tabela temporária com o manifesto, `FOR UPDATE`, `EXCEPT` nos dois sentidos, `RAISE EXCEPTION` em divergência e `ROW_COUNT` conferido;
+  3. o placeholder `/*MANIFESTO*/` impede a execução por engano.
+
+  Testado com os mesmos cenários do script.
+
+## Rollback da migration
+O `down` **não destrói nada**: mantém o histórico de eliminação, o CHECK, a geração e o trigger e a nulidade das colunas. O schema novo é compatível com o código `95e7c7f` (testado), então reverter significa voltar o código. Nenhum rollback recupera credenciais eliminadas.
+
+## `status_conexao = 'revogada'`
+- `VARCHAR(20)` sem CHECK e sem validação no backend.
+- O proxy PHP converte o valor em `null`.
+- Teste PG: aceito por todas as constraints e triggers.
+- A pré-checagem do SQL lista as constraints e os triggers reais da tabela, para conferir em produção antes de aplicar.
+
+## Auditoria
+- O evento `integracao_desativada` grava ator, condomínio, `entidade_id`, IP e `detalhes` exatamente `{ provider, credenciais_eliminadas, efeito }`.
+- Testado: nenhuma senha, hash, client_id, cifrado ou token na auditoria e nos logs.
+- É best-effort depois do commit. O registro atômico fica em `credenciais_eliminadas_em`/`_por`.
+- **Correção encontrada pelos testes:** `registrarAuditoria` registrava `error.message` cru quando a gravação falhava, e a mensagem de erro pode conter valores. Agora registra só o tipo e o SQLSTATE.
+
+## Equivalência e `SequelizeMeta`
+- A migration executa o bloco UP do SQL; um teste confere que é o mesmo texto.
+- O `sequelize-cli` deste projeto aponta para o MySQL legado (`src/database/config.js`), e as migrations do Postgres são aplicadas manualmente.
+- Depois de aplicar pelo DBeaver, rodar o bloco `[BLOCO:sequelizemeta]` (seção 6 do SQL):
+  - se existir `SequelizeMeta` (em `public` ou em `"condominio-bh"`), ele registra a migration uma única vez;
+  - se não existir, registrar a aplicação manual no controle de mudanças.
+- Rodar a migration depois da aplicação manual também é seguro, porque ela é idempotente.
+
+## Riscos residuais da B2.2.1
+- **Código anterior durante a transição:** ainda grava token sem geração e o usaria. O código novo ignora esse token, e o trigger o zera a cada mudança de credencial.
+- **Auditoria:** continua best-effort.
+- **CHECK:** fica `NOT VALID` até o VALIDATE manual.
+- **Continuam valendo:**
+  - os limites físicos (backups, PITR, WAL);
+  - a revogação no portal de cada banco;
+  - a chamada já em andamento, que termina.

@@ -93,13 +93,16 @@ describe('revogação de cada provedor', () => {
 
     const [update] = callsMatching(RE_REVOGA);
     for (const coluna of ['client_id', 'client_secret_cifrado', 'certificado_cifrado', 'chave_privada_cifrada',
-      'access_token_cifrado', 'access_token_expira_em', 'ultimo_erro']) {
+      'access_token_cifrado', 'access_token_expira_em', 'access_token_geracao', 'ultimo_erro']) {
       expect(update.sql).toMatch(new RegExp(`\\b${coluna} = NULL`));
     }
     expect(update.sql).toMatch(/status_conexao = 'revogada'/);
     expect(update.sql).toMatch(/credenciais_eliminadas_em = NOW\(\)/);
     expect(update.sql).toMatch(/WHERE id = :id AND id_condominio = :idCondominio/);
-    expect(update.replacements).toEqual({ id: 5, idCondominio: 1 });
+    // B2.2.1: ator gravado na mesma transação; a geração é imposta pelo trigger (não aparece no SET).
+    expect(update.sql).toMatch(/credenciais_eliminadas_por = :idUsuario/);
+    expect(update.sql).not.toMatch(/credenciais_geracao/);
+    expect(update.replacements).toEqual({ id: 5, idCondominio: 1, idUsuario: 20 });
     // Dados de conciliação e regras preservados na linha.
     expect(update.sql).not.toMatch(/conta_corrente|agencia|chave_pix|multa_percentual|juros_mora|provider =|ambiente =/);
 
@@ -297,7 +300,9 @@ describe('caches e tokens locais', () => {
     global.fetch = jest.fn(async () => resp({ access_token: 'token-ficticio-corrida', expires_in: 3600 }));
     await expect(obterAccessToken(linha)).rejects.toBeInstanceOf(bankingGuard.BankingIntegrationInactiveError);
     const [persist] = callsMatching(/SET access_token_cifrado = :accessTokenCifrado/);
-    expect(persist.sql).toMatch(/WHERE id = :id AND ativo = true AND client_secret_cifrado IS NOT NULL\s+RETURNING id/);
+    // B2.2.1: condição por GERAÇÃO (não só ativo = true).
+    expect(persist.sql).toMatch(/WHERE id = :id AND ativo = true AND credenciais_geracao = :geracao\s+RETURNING id/);
+    expect(persist.replacements.geracao).toBe('1');
     // Sem cache: a próxima chamada volta ao OAuth (de novo descartado).
     await expect(obterAccessToken(linha)).rejects.toBeInstanceOf(bankingGuard.BankingIntegrationInactiveError);
     expect(global.fetch).toHaveBeenCalledTimes(2);

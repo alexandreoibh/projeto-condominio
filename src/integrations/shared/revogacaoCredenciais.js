@@ -21,6 +21,28 @@ const postgres = require('../../database/postgres');
 
 const LOCK_TIMEOUT_PADRAO_MS = 5000;
 
+// Trecho ÚNICO da eliminação (usado pela API e pelo procedimento de resíduos).
+// credenciais_geracao NÃO aparece aqui: o trigger trg_fin_integracao_geracao a
+// incrementa (e zera o token) porque credenciais e ativo mudam.
+const SQL_SET_REVOGACAO = `ativo = false,
+              client_id = NULL,
+              client_secret_cifrado = NULL,
+              certificado_cifrado = NULL,
+              chave_privada_cifrada = NULL,
+              access_token_cifrado = NULL,
+              access_token_expira_em = NULL,
+              access_token_geracao = NULL,
+              ultimo_erro = NULL,
+              status_conexao = 'revogada',
+              credenciais_eliminadas_em = NOW(),
+              credenciais_eliminadas_por = :idUsuario,
+              updated_at = NOW()`;
+
+// Linha que ainda guarda algum dado de autenticação.
+const SQL_POSSUI_CREDENCIAIS = `(client_id IS NOT NULL OR client_secret_cifrado IS NOT NULL OR certificado_cifrado IS NOT NULL
+               OR chave_privada_cifrada IS NOT NULL OR access_token_cifrado IS NOT NULL
+               OR access_token_expira_em IS NOT NULL)`;
+
 const ERROS = Object.freeze({
   EM_ANDAMENTO: { status: 409, codigo: 'BANKING_OPERACAO_EM_ANDAMENTO', message: 'Há uma operação em andamento nesta integração. Tente novamente em instantes.' },
   INDISPONIVEL: { status: 503, codigo: 'BANKING_REVOCATION_UNAVAILABLE', message: 'Não foi possível desativar a integração agora. Tente novamente mais tarde.' },
@@ -53,6 +75,11 @@ async function _rollbackSeguro(transaction) {
   if (transaction && !transaction.finished) await transaction.rollback().catch(() => {});
 }
 
+function _idUsuario(valor) {
+  const n = Number.parseInt(valor, 10);
+  return Number.isInteger(n) && n > 0 ? n : null;
+}
+
 function _lockTimeoutMs(valor) {
   const n = Number.parseInt(valor, 10);
   return Number.isInteger(n) && n >= 50 && n <= 60000 ? n : LOCK_TIMEOUT_PADRAO_MS;
@@ -62,13 +89,14 @@ function _lockTimeoutMs(valor) {
  * @param {object} p
  * @param {number|string} p.id
  * @param {number|string} p.idCondominio escopo obrigatório (outro condomínio → não encontrada)
+ * @param {number|null} [p.idUsuario] ator (gravado em credenciais_eliminadas_por)
  * @param {number} [p.lockTimeoutMs]
  * @param {boolean} [p.somenteInativa] procedimento de resíduos: nunca revoga uma
  *   integração que esteja ATIVA no momento do lock (reconectada depois do inventário).
  * @returns {Promise<{encontrada: false} | {encontrada: true, efeito: 'revogada'|'ja_revogada'|'ignorada_ativa', provider: string}>}
  * @throws {RevogacaoError}
  */
-async function revogarIntegracao({ id, idCondominio, lockTimeoutMs, somenteInativa = false } = {}) {
+async function revogarIntegracao({ id, idCondominio, idUsuario = null, lockTimeoutMs, somenteInativa = false } = {}) {
   if (id === null || id === undefined || idCondominio === null || idCondominio === undefined) {
     return { encontrada: false };
   }
@@ -78,10 +106,7 @@ async function revogarIntegracao({ id, idCondominio, lockTimeoutMs, somenteInati
     await postgres.query(`SET LOCAL lock_timeout = '${_lockTimeoutMs(lockTimeoutMs)}ms'`, { transaction });
 
     const [linha] = await postgres.query(
-      `SELECT id, provider, ativo,
-              (client_id IS NOT NULL OR client_secret_cifrado IS NOT NULL OR certificado_cifrado IS NOT NULL
-               OR chave_privada_cifrada IS NOT NULL OR access_token_cifrado IS NOT NULL
-               OR access_token_expira_em IS NOT NULL) AS possui_credenciais
+      `SELECT id, provider, ativo, ${SQL_POSSUI_CREDENCIAIS} AS possui_credenciais
          FROM "condominio-bh".tb_fin_integracao_bancaria
         WHERE id = :id AND id_condominio = :idCondominio
         FOR UPDATE`,
@@ -98,27 +123,17 @@ async function revogarIntegracao({ id, idCondominio, lockTimeoutMs, somenteInati
       return { encontrada: true, efeito: 'ignorada_ativa', provider: linha.provider };
     }
 
-    if (linha.ativo !== true && linha.possui_credenciais !== true) {
+    if (linha.ativo === false && linha.possui_credenciais === false) {
       await transaction.commit(); // idempotente: nada a eliminar
       return { encontrada: true, efeito: 'ja_revogada', provider: linha.provider };
     }
 
     const [atualizadas] = await postgres.query(
       `UPDATE "condominio-bh".tb_fin_integracao_bancaria
-          SET ativo = false,
-              client_id = NULL,
-              client_secret_cifrado = NULL,
-              certificado_cifrado = NULL,
-              chave_privada_cifrada = NULL,
-              access_token_cifrado = NULL,
-              access_token_expira_em = NULL,
-              ultimo_erro = NULL,
-              status_conexao = 'revogada',
-              credenciais_eliminadas_em = NOW(), -- última eliminação (reconexão não apaga o registro)
-              updated_at = NOW()
+          SET ${SQL_SET_REVOGACAO}
         WHERE id = :id AND id_condominio = :idCondominio
         RETURNING id`,
-      { replacements: { id, idCondominio }, type: QueryTypes.UPDATE, transaction }
+      { replacements: { id, idCondominio, idUsuario: _idUsuario(idUsuario) }, type: QueryTypes.UPDATE, transaction }
     );
     if (!Array.isArray(atualizadas) || atualizadas.length !== 1) {
       throw new Error('revogação não atualizou exatamente uma linha');
@@ -144,4 +159,7 @@ function invalidarCachesLocais(idIntegracao) {
   }
 }
 
-module.exports = { revogarIntegracao, invalidarCachesLocais, RevogacaoError, ERROS, LOCK_TIMEOUT_PADRAO_MS };
+module.exports = {
+  revogarIntegracao, invalidarCachesLocais, RevogacaoError, ERROS, LOCK_TIMEOUT_PADRAO_MS,
+  SQL_SET_REVOGACAO, SQL_POSSUI_CREDENCIAIS, _idUsuario
+};

@@ -132,7 +132,7 @@ describe('camada final: clients HTTP/OAuth e decifragem', () => {
     definirFlag('true');
     await expect(obterAccessToken(credencial({ provider: prov, id: 102, ativo: false }))).rejects.toBeInstanceOf(bankingGuard.BankingIntegrationInactiveError);
     // Linha lida no início da requisição dizia ativa, mas foi desativada antes do OAuth:
-    on(/SELECT access_token_cifrado, access_token_expira_em, ativo/, () => [{ access_token_cifrado: null, access_token_expira_em: null, ativo: false }]);
+    simularReleitura(credencial({ provider: prov, id: 103, ativo: false }));
     definirFlag('true');
     await expect(obterAccessToken(credencial({ provider: prov, id: 103 }))).rejects.toBeInstanceOf(bankingGuard.BankingIntegrationInactiveError);
     expect(global.fetch).not.toHaveBeenCalled();

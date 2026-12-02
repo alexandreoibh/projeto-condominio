@@ -1,9 +1,7 @@
 'use strict';
 
-const { QueryTypes } = require('sequelize');
-const postgres = require('../../database/postgres');
 const credentialCipher = require('../shared/credentialCipher');
-const bankingGuard = require('../shared/bankingGuard');
+const { obterAccessTokenSeguro } = require('../shared/tokenBancario');
 const { mensagemSegura, codigoErroBancario } = require('../shared/erroBancario');
 const { requisitarToken } = require('./itauHttpClient');
 
@@ -12,97 +10,30 @@ const { requisitarToken } = require('./itauHttpClient');
 // fonte de verdade fica no banco (access_token_cifrado/access_token_expira_em
 // de tb_fin_integracao_bancaria), porque em Vercel cada instância fria não
 // compartilha este Map.
-const cacheLocal = new Map(); // id_integracao -> { accessToken, expiraEm }
-
-const MARGEM_EXPIRACAO_MS = 60 * 1000;
-
-function _tokenValido(expiraEm) {
-  return expiraEm && new Date(expiraEm).getTime() - MARGEM_EXPIRACAO_MS > Date.now();
-}
+const cacheLocal = new Map(); // id_integracao -> { accessToken, expiraEm, cifrado, geracao }
 
 /**
- * @param {object} credencial Linha de tb_fin_integracao_bancaria (com campos
- *   *_cifrado ainda cifrados — este módulo é quem decifra).
+ * B2.2.1: lógica de concorrência ÚNICA em shared/tokenBancario.js — relê a
+ * linha, exige integração ativa, credenciais completas e a MESMA geração de
+ * credenciais; cache e token persistido só valem para essa geração; o token
+ * novo só é gravado se a linha ainda estiver nela. Decifra sempre da linha
+ * relida (nunca do objeto recebido).
+ *
+ * @param {object} credencial Linha de tb_fin_integracao_bancaria.
  * @returns {Promise<string>} access_token válido.
  */
 async function obterAccessToken(credencial) {
-  // Contenção B2.1: interruptor global + integração ativa antes do cache, da
-  // decifragem e do OAuth.
-  bankingGuard.exigirHabilitado();
-  bankingGuard.exigirIntegracaoAtiva(credencial);
-  // Relê a linha SEMPRE (antes do cache L1): desativada ou removida depois do
-  // início da operação → não usa token em cache, não renova, não decifra.
-  // Também serve para ver se outra instância já renovou o token.
-  const [linhaAtual] = await postgres.query(
-    `SELECT access_token_cifrado, access_token_expira_em, ativo, provider, ambiente,
-            client_id, client_secret_cifrado, certificado_cifrado, chave_privada_cifrada
-       FROM "condominio-bh".tb_fin_integracao_bancaria
-      WHERE id = :id`,
-    { replacements: { id: credencial.id }, type: QueryTypes.SELECT }
-  );
-  if (!linhaAtual || linhaAtual.ativo !== true) {
-    cacheLocal.delete(credencial.id);
-    throw new bankingGuard.BankingIntegrationInactiveError();
-  }
-  // B2.2: credenciais completas na linha RELIDA. Integração revogada
-  // (credenciais eliminadas) ou incompleta → 409, sem cache, sem decifrar.
-  if (!bankingGuard.credenciaisCompletas(linhaAtual)) {
-    cacheLocal.delete(credencial.id);
-    throw new bankingGuard.BankingIntegrationInactiveError();
-  }
-
-  // B2.1.1: o cache só vale para a MESMA versão do token gravada no banco.
-  // Reconexão/rotação (access_token_cifrado = NULL ou outro valor) o invalida
-  // em qualquer instância na próxima operação.
-  const cacheado = cacheLocal.get(credencial.id);
-  if (cacheado && linhaAtual.access_token_cifrado && cacheado.cifrado === linhaAtual.access_token_cifrado
-    && _tokenValido(cacheado.expiraEm)) {
-    return cacheado.accessToken;
-  }
-
-  if (linhaAtual?.access_token_cifrado && _tokenValido(linhaAtual.access_token_expira_em)) {
-    const accessToken = credentialCipher.decrypt(linhaAtual.access_token_cifrado);
-    cacheLocal.set(credencial.id, { accessToken, expiraEm: linhaAtual.access_token_expira_em, cifrado: linhaAtual.access_token_cifrado });
-    return accessToken;
-  }
-
-  const clientSecret = credentialCipher.decrypt(linhaAtual.client_secret_cifrado);
-  const certificadoBase64 = linhaAtual.certificado_cifrado ? credentialCipher.decrypt(linhaAtual.certificado_cifrado) : undefined;
-  const chavePrivadaBase64 = linhaAtual.chave_privada_cifrada ? credentialCipher.decrypt(linhaAtual.chave_privada_cifrada) : undefined;
-
-  const resultado = await requisitarToken({
-    ambiente: linhaAtual.ambiente,
-    clientId: linhaAtual.client_id,
-    clientSecret,
-    certificadoBase64,
-    chavePrivadaBase64,
+  return obterAccessTokenSeguro({
+    credencial,
+    cache: cacheLocal,
+    requisitar: (linha) => requisitarToken({
+      ambiente: linha.ambiente,
+      clientId: linha.client_id,
+      clientSecret: credentialCipher.decrypt(linha.client_secret_cifrado),
+      certificadoBase64: linha.certificado_cifrado ? credentialCipher.decrypt(linha.certificado_cifrado) : undefined,
+      chavePrivadaBase64: linha.chave_privada_cifrada ? credentialCipher.decrypt(linha.chave_privada_cifrada) : undefined,
+    }),
   });
-
-  const expiraEm = new Date(Date.now() + resultado.expires_in * 1000);
-  const accessTokenCifrado = credentialCipher.encrypt(resultado.access_token);
-
-  // B2.2: só persiste se a integração continua ativa e com credenciais (a
-  // revogação pode ter ocorrido durante o OAuth). 0 linhas → token descartado.
-  const [persistidas] = await postgres.query(
-    `UPDATE "condominio-bh".tb_fin_integracao_bancaria
-        SET access_token_cifrado = :accessTokenCifrado,
-            access_token_expira_em = :expiraEm,
-            updated_at = NOW()
-      WHERE id = :id AND ativo = true AND client_secret_cifrado IS NOT NULL
-      RETURNING id`,
-    {
-      replacements: { id: credencial.id, accessTokenCifrado, expiraEm },
-      type: QueryTypes.UPDATE,
-    }
-  );
-
-  if (!Array.isArray(persistidas) || persistidas.length === 0) {
-    cacheLocal.delete(credencial.id);
-    throw new bankingGuard.BankingIntegrationInactiveError();
-  }
-
-  cacheLocal.set(credencial.id, { accessToken: resultado.access_token, expiraEm, cifrado: accessTokenCifrado });
-  return resultado.access_token;
 }
 
 /**

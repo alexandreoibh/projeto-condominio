@@ -88,7 +88,9 @@ async function registrarAuditoria({
       }
     );
   } catch (error) {
-    console.error(`[auditoria] Falha ao registrar ${acao}:`, error?.message);
+    // B2.2.1: só tipo e SQLSTATE — a mensagem do erro pode conter valores do INSERT.
+    const sqlstate = (error && (error.parent || error.original || error).code) || null;
+    console.error(`[auditoria] Falha ao registrar ${acao}: ${JSON.stringify({ erro: error?.name || 'Error', sqlstate })}`);
   }
 }
 
