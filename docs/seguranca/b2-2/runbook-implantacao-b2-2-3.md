@@ -651,14 +651,19 @@ Executado pelo operador com `portao-final-somente-leitura.sql` (versionado nesta
 ### E.1 Evidências da migration (informadas pelo operador)
 | Item | Resultado | Esperado | Situação |
 |---|---|---|---|
-| Execução do bloco `DO $up$` (linhas 85–249) | sucesso; NOTICE `B2.2 verificação: OK (colunas, CHECK, função e trigger conferem).` | NOTICE `B2.2 verificação: OK …` | **conforme** (duração exata pendente, E.2-1) |
+| Execução do bloco `DO $up$` (linhas 85–249) | sucesso; NOTICE `B2.2 verificação: OK (colunas, CHECK, função e trigger conferem).` | NOTICE `B2.2 verificação: OK …` | **conforme** (duração não aferida: exceção E.2-1) |
 | Verificação estrutural avulsa | OK | NOTICE OK | conforme |
-| SequelizeMeta | NOTICE `SequelizeMeta reconciliado em "SequelizeMeta"` | NOTICE de registro ou de inexistência | **conforme** (schema pendente, E.2-2) |
+| SequelizeMeta | NOTICE `SequelizeMeta reconciliado em "SequelizeMeta"`; tabela `public."SequelizeMeta"` (confirmado pelo operador) | NOTICE de registro ou de inexistência | **conforme** |
+| `pos-migration-somente-leitura.sql` | 10 indicadores true, incluindo `migracao_aprovada` | todos true | **conforme** |
+| Cobranças | 48 (7 emitidas, 11 com erro, 30 pagas) | 48 (7/11/30) | conforme |
+| Integração id 2 | inativa, `erro`, geração 1, resíduo preservado | idem | conforme |
+| CHECK `ck_fin_integracao_ativa_credenciais` | criado, `NOT VALID`, versão `b2.2.3` | idem | conforme |
+| Trigger `trg_fin_integracao_geracao` | habilitado (`O`) | `O` | conforme |
 
 Nota sobre o schema da SequelizeMeta: `sequelizemeta.sql` resolve
-`COALESCE(to_regclass('public."SequelizeMeta"'), to_regclass('"condominio-bh"."SequelizeMeta"'))`
-e o `regclass` só sai sem schema quando a tabela está num schema do `search_path`. A mensagem indica,
-**muito provavelmente**, `public."SequelizeMeta"`, mas isso não é prova. Para confirmar (somente leitura):
+`COALESCE(to_regclass('public."SequelizeMeta"'), to_regclass('"condominio-bh"."SequelizeMeta"'))`,
+e o `regclass` sai sem schema quando a tabela está num schema do `search_path`. O operador confirmou
+`public` com esta consulta (somente leitura):
 
 ```sql
 SELECT to_regclass('public."SequelizeMeta"') IS NOT NULL          AS em_public,
@@ -666,28 +671,23 @@ SELECT to_regclass('public."SequelizeMeta"') IS NOT NULL          AS em_public,
        current_setting('search_path')                             AS search_path;
 ```
 
-Duração exata da migration: DBeaver → aba *Statistics* / *Execution log* da execução (ou
-*Window → Query Manager*), sem reexecutar nada.
-| `pos-migration-somente-leitura.sql` | 10 indicadores true, incluindo `migracao_aprovada` | todos true | **conforme** |
-| Cobranças | 48 (7 emitidas, 11 com erro, 30 pagas) | 48 (7/11/30) | conforme |
-| Integração id 2 | inativa, `erro`, geração 1, resíduo preservado | idem | conforme |
-| CHECK `ck_fin_integracao_ativa_credenciais` | criado, `NOT VALID`, versão `b2.2.3` | idem | conforme |
-| Trigger `trg_fin_integracao_geracao` | habilitado (`O`) | `O` | conforme |
-
 Estado atual de produção: **schema B2.2.3 aplicado**, backend `95e7c7f` (compatível), interruptor bancário **desligado** e resíduo id 2 **preservado** (eliminação não autorizada).
 
 ### E.2 Portão do deploy do backend (todos obrigatórios)
 | # | Item | Situação |
 |---|---|---|
-| 1 | Texto do NOTICE da migration e duração | NOTICE **conforme**; duração exata pendente (operador) |
-| 2 | NOTICE do SequelizeMeta (tabela usada) | NOTICE registrado (`"SequelizeMeta"`); schema pendente (operador, consulta em E.1) |
-| 3 | Testes funcionais do backend atual (`95e7c7f`) sobre o schema novo: login; tela de integrações (listagem 200, situação `inativa`, sem campos novos, Conectar oculto); telas financeiras e boletos existentes | pendente (operador) |
-| 4 | Logs da Vercel por pelo menos 30 min depois da migration: nenhum erro com SQLSTATE `23514`, `23502` ou `42703` e nenhum 500 novo | pendente (operador) |
-| 5 | Vercel, sem exibir valores: `BANKING_INTEGRATIONS_ENABLED` ausente ou diferente de `true`; `INTEGRATION_ENCRYPTION_KEY` presente; nenhuma variável nova | pendente (operador) |
-| 6 | Vercel: Production Branch = `main`; id do deployment atual (`95e7c7f`) anotado para o rollback | pendente (operador) |
+| 1 | Texto do NOTICE da migration e duração | **exceção aceita** pelo operador: NOTICE conforme; duração **não aferida** (não há reexecução para medir) |
+| 2 | NOTICE do SequelizeMeta (tabela usada) | **conforme**: `public."SequelizeMeta"` |
+| 3 | Testes funcionais do backend atual (`95e7c7f`) sobre o schema novo: login; tela de integrações (listagem 200, situação `inativa`, sem campos novos, Conectar oculto); telas financeiras e boletos existentes | **conforme** (homologação funcional aprovada pelo operador) |
+| 4 | Logs da Vercel por pelo menos 30 min depois da migration: nenhum erro com SQLSTATE `23514`, `23502` ou `42703` e nenhum 500 novo | **exceção aceita** pelo operador: requisições financeiras HTTP 200; há um HTTP 500 na foto do usuário, problema de arquitetura conhecido, fora do escopo da B2.2.3 e a tratar depois. Os detalhes desse 500 **não foram analisados** (risco aceito). A B2.2 (`95e7c7f..6913bfe`) não altera código de foto ou avatar |
+| 5 | Vercel, sem exibir valores: `BANKING_INTEGRATIONS_ENABLED` ausente ou diferente de `true`; `INTEGRATION_ENCRYPTION_KEY` presente; nenhuma variável nova | **conforme**: `BANKING_INTEGRATIONS_ENABLED` inexistente; `INTEGRATION_ENCRYPTION_KEY` presente em Production, sem alteração. Ausente = desligado: `habilitado()` em `src/integrations/shared/bankingGuard.js` só aceita o valor exato `'true'` (coberto em `tests/bankingGuard.test.js`) |
+| 6 | Vercel: Production Branch = `main`; id do deployment atual (`95e7c7f`) anotado para o rollback | deployment atual `95e7c7f`, branch `main`, Ready (rollback); Production Branch = `main` **conforme** (conferido pelo operador no painel, Settings → Git) |
 | 7 | `git fetch origin` e `git log --oneline HEAD..origin/main` vazio (main remota não andou) | **conforme** em 02/12/2026 14:40: `origin/main` = `main` = `95e7c7f`, ancestral do HEAD (fast-forward possível). **Repetir imediatamente antes do E.3.** |
 | 8 | Regressão local no HEAD da branch: **998 aprovados** (`npx jest`) e **303 aprovados** (`tests/pg`, PostgreSQL local), 0 falhas | **conforme** (executado em 02/12/2026 no `3d9093e` e reexecutado no `4cefbcf` depois da recuperação abaixo; o código é idêntico ao `6913bfe`) |
-| 9 | Autorização expressa para merge, push e deploy | pendente |
+| 9 | Autorização expressa para merge, push e deploy | **recebida** em 02/12/2026 (merge fast-forward, push para `main` e deploy do backend; sem frontend, sem etapa 9, sem reativação bancária) |
+
+Outros pontos conferidos para a publicação: o deploy não aplica migrations (sem script de build nem
+migração no boot; `vercel.json` usa `@vercel/node` em `server.js`) e não altera o banco.
 
 Ocorrência (02/12/2026, 14:24:39): um *restore* acionado por engano no editor regravou 60 arquivos do
 working tree com uma versão antiga (próxima de `b115f92`). O git não foi afetado: o índice estava
