@@ -22,12 +22,18 @@ const PROIBIDOS = [
 ];
 
 describe('docs/seguranca/b2-2 sem dados locais ou sensíveis', () => {
-  test('a pasta contém a pré-checagem e o contrato', () => {
-    expect(ARQUIVOS).toEqual(expect.arrayContaining(['precheck-producao-somente-leitura.sql', 'contrato-api-bancaria-b2-2-3.md']));
+  test('a pasta contém a pré-checagem, o contrato e o runbook', () => {
+    expect(ARQUIVOS).toEqual(expect.arrayContaining([
+      'precheck-producao-somente-leitura.sql', 'contrato-api-bancaria-b2-2-3.md', 'runbook-implantacao-b2-2-3.md'
+    ]));
   });
 
   test.each(ARQUIVOS)('%s', (arquivo) => {
-    const texto = fs.readFileSync(path.join(PASTA, arquivo), 'utf8');
+    // Hashes hexadecimais puros de commit git (40) e SHA-256 (64) são referências
+    // de integridade, não segredos: removidos antes da busca por "token longo".
+    const texto = fs.readFileSync(path.join(PASTA, arquivo), 'utf8')
+      .replace(/\b[0-9a-f]{64}\b/g, '<sha256>')
+      .replace(/\b[0-9a-f]{40}\b/g, '<sha1>');
     for (const [nome, regex] of PROIBIDOS) {
       expect([nome, regex.test(texto)]).toEqual([nome, false]);
     }

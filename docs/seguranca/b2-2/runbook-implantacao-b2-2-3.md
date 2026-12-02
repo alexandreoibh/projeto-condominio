@@ -1,0 +1,419 @@
+# Runbook: implantação controlada da B2.2.3 (eliminação de credenciais bancárias)
+
+**Regra geral:** cada etapa que altere produção (migration, deploy, eliminação) depende de **autorização expressa e separada**. As operações bancárias permanecem **desabilitadas** (`BANKING_INTEGRATIONS_ENABLED` ausente ou diferente de `true`) durante toda a implantação.
+
+| Item | Valor |
+|---|---|
+| Branch do backend | `security/banking-b2-2` |
+| Código a implantar | idêntico ao commit `6913bfe527eb5dca4eb1cc91d3ee7487d2c3cfa9`. O commit de deploy é o HEAD da branch: inclui este runbook e não altera `src/` nem `scripts/` |
+| Backend em produção | `95e7c7f87e29d62e6092714722b03c5ccc3725c5` (`main` e `origin/main`) |
+| Frontend F2.2 | commit `e328de9a` (repositório PHP, branch `security/banking-f2-2`) |
+| Snapshot Neon | `emorador-pre-b223-20261202`, branch production, 02/12/2026 00:29:44 BRT, sem expiração, 45,27 MB; PITR de 6 h |
+| Backup externo | gerado com pg_dump 18.7; `pg_restore --list` com 738 entradas (validação completa na etapa 2) |
+
+## Ordem segura de implantação
+1. Conferir o repositório (etapa 1).
+2. Validar o backup (etapa 2) e o snapshot (etapa 2B).
+3. Pré-checagem somente leitura e análise dos resultados (etapas 3 e 4).
+4. **Migration** (etapa 5). O backend `95e7c7f` continua no ar e é compatível.
+5. Verificações pós-migration (etapa 6).
+6. **Deploy do backend** (etapa 7) e publicação do frontend F2.2.
+7. Smoke tests e homologação (etapas 7 e 10).
+8. **Outra janela, com autorização própria:** credenciais residuais (etapa 9).
+
+> **Nunca** faça o deploy do backend B2.2 antes da migration. Sem o schema novo, a desativação responde 503 `BANKING_REVOCATION_UNAVAILABLE` e as operações bancárias respondem 409, por falta de `credenciais_geracao`.
+
+### Compatibilidade código × banco
+
+| Backend | Banco | Resultado |
+|---|---|---|
+| `95e7c7f` (atual) | sem a migration | estado de hoje |
+| `95e7c7f` (atual) | **com a migration** | **compatível**, testado em PostgreSQL real (detalhes abaixo) |
+| B2.2.3 | sem a migration | **não usar**: DELETE dá 503 (nada é apagado); operações dão 409 |
+| B2.2.3 | com a migration | estado final desejado |
+
+Detalhes da linha "`95e7c7f` com a migration":
+- **Funciona:** listagem, conectar (INSERT/UPDATE), PUT de multa e juros, desativar (só `ativo = false`) e gravação de token.
+- **Não vaza:** o serializador do `95e7c7f` usa uma lista fixa de campos, então as colunas novas não aparecem nas respostas.
+- **Ressalva:** um UPDATE numa linha **ativa** que já viole o CHECK novo falha (23514). A seção 6 da pré-checagem mostra essas linhas.
+
+---
+
+## 1. Confirmar branch, commit e árvore limpa
+Executar no diretório do backend. O `git fetch` é operação remota e quem executa é o operador.
+
+```bash
+git fetch origin
+git status --porcelain                          # esperado: nenhuma linha
+git branch --show-current                       # esperado: security/banking-b2-2
+git rev-parse origin/main                       # esperado: 95e7c7f87e29d62e6092714722b03c5ccc3725c5
+git log --oneline origin/main..HEAD             # esperado: 5 linhas (runbook + 6913bfe, f16ee8d, 32fad49, cd5406a)
+git merge-base --is-ancestor origin/main HEAD && echo "fast-forward OK"
+git log --oneline HEAD..origin/main             # esperado: nenhuma linha (main não andou)
+git diff --stat 6913bfe HEAD                    # esperado: só docs/seguranca/b2-2/ e tests/docsSegurancaB22.test.js
+git diff --quiet 6913bfe HEAD -- src scripts && echo "código idêntico ao 6913bfe"
+```
+
+**Arquivos operacionais:** extraia-os exatamente como estão no commit e confira o SHA-256 antes de abrir no DBeaver.
+
+```bash
+mkdir -p ../b223-implantacao
+for f in src/database/sql/20261202000001-b2-2-eliminacao-credenciais.sql \
+         src/database/sql/20261202000002-b2-2-credenciais-residuais.sql \
+         docs/seguranca/b2-2/precheck-producao-somente-leitura.sql; do
+  git show HEAD:"$f" > "../b223-implantacao/$(basename "$f")"
+done
+sha256sum ../b223-implantacao/*.sql
+```
+No PowerShell: `Get-FileHash ..\b223-implantacao\*.sql -Algorithm SHA256`.
+
+| Arquivo | SHA-256 esperado |
+|---|---|
+| `20261202000001-b2-2-eliminacao-credenciais.sql` | `2534097efd74da091fbc6c91e9303beb0b34e527bed4f01cd59c9a5d61004684` |
+| `20261202000002-b2-2-credenciais-residuais.sql` | `2e084f9ad02f31a0e0f9ba22aa3fb7769eb3bfaf3824538baca79466bd29de09` |
+| `precheck-producao-somente-leitura.sql` | `dce5aa124b7f2ba649204bebd0157fcfd5c5535bafac25f34cffe4d3f21e669a` |
+| `src/database/migrations/20261202000001-b2-2-eliminacao-credenciais.js` | `726e6303894d401da6afede6f403be9f726b360af2d7d7bf3b01a8b2525c2a4b` |
+
+**PARE** se algum valor divergir.
+
+---
+
+## 2. Validar o backup externo em ambiente isolado
+O backup contém dados pessoais e credenciais cifradas. Guarde-o em local protegido e com acesso restrito, e nunca o anexe em chamados ou chats.
+
+**Pré-requisito: PostgreSQL 18.** O arquivo foi gerado pelo **pg_dump 18.7**. Um `pg_restore` mais antigo (ex.: 15) não lê o arquivo ("unsupported version in file header"). Um servidor mais antigo pode recusar parâmetros emitidos pelo dump 18 (ex.: `transaction_timeout`). Por isso, use os **binários portáteis do PostgreSQL 18** (pacote zip oficial para Windows, sem instalar serviço) num cluster **temporário**, ouvindo só em `localhost`, numa porta exclusiva (ex.: 55438).
+
+1. **Integridade do arquivo:** anote nome, tamanho, data e SHA-256 (`Get-FileHash <arquivo> -Algorithm SHA256`). Faça uma segunda cópia protegida, offline.
+2. **Catálogo** (já feito: 738 entradas). Confira também que existem as entradas de dados das tabelas críticas e anote as entradas de extensões, roles e permissões:
+   ```bash
+   <pg18>/bin/pg_restore --list <arquivo> > catalogo.txt
+   grep -c ";" catalogo.txt
+   grep -E "TABLE DATA \"condominio-bh\" (tb_fin_integracao_bancaria|tb_fin_cobranca_bancaria|tb_fin_receitas|tb_webhook_bancario_log|tb_auditoria_seguranca|\"tb-usuarios\")" catalogo.txt
+   grep -Ei "EXTENSION|ROLE|ACL" catalogo.txt
+   ```
+   O cabeçalho do catálogo mostra `Dumped from database version` (versão do Neon) e `Dumped by pg_dump version` (18.7).
+3. **Cluster temporário e isolado:**
+   ```bash
+   <pg18>/bin/initdb -D <pasta_temporaria>/pgdata18 -U postgres -A trust -E UTF8
+   <pg18>/bin/pg_ctl -D <pasta_temporaria>/pgdata18 -o "-p 55438 -c listen_addresses=localhost" -l <pasta_temporaria>/pg18.log start
+   <pg18>/bin/createdb -h localhost -p 55438 -U postgres b223_verificacao_backup
+   ```
+4. **Restauração** com log completo, sem parar no primeiro erro, para inventariar tudo:
+   ```bash
+   <pg18>/bin/pg_restore -h localhost -p 55438 -U postgres -d b223_verificacao_backup \
+     --no-owner --no-privileges --verbose <arquivo> 2> restauracao.log
+   grep -n "error" restauracao.log
+   ```
+   - **Aceitável:** erros só de extensões ou objetos específicos do Neon que não existem num PostgreSQL comum (ex.: extensões da plataforma), e nenhum erro em tabelas, dados, índices ou constraints do schema `"condominio-bh"`.
+   - **PARE:** qualquer erro de `TABLE`, `TABLE DATA`, `INDEX`, `CONSTRAINT` ou `FK CONSTRAINT` das tabelas da aplicação.
+5. **Comparar contagens.** Rode a consulta no banco restaurado e em produção (é só leitura), e compare:
+   ```sql
+   SELECT 'tb_fin_integracao_bancaria' AS tabela, count(*) FROM "condominio-bh".tb_fin_integracao_bancaria
+   UNION ALL SELECT 'tb_fin_cobranca_bancaria', count(*) FROM "condominio-bh".tb_fin_cobranca_bancaria
+   UNION ALL SELECT 'tb_fin_receitas', count(*) FROM "condominio-bh".tb_fin_receitas
+   UNION ALL SELECT 'tb_webhook_bancario_log', count(*) FROM "condominio-bh".tb_webhook_bancario_log
+   UNION ALL SELECT 'tb_auditoria_seguranca', count(*) FROM "condominio-bh".tb_auditoria_seguranca
+   UNION ALL SELECT 'tb-usuarios', count(*) FROM "condominio-bh"."tb-usuarios";
+   ```
+   - **Integrações e cobranças:** devem ser iguais (há pouca escrita com o interruptor desligado).
+   - **Auditoria e usuários:** podem ter crescido em produção depois do backup. Um número **menor** em produção é anomalia e exige investigação.
+6. **Estrutura:** a de `tb_fin_integracao_bancaria` no banco restaurado deve ser igual à da seção 2.1 da pré-checagem, sem as colunas da B2.2 (o backup é anterior à migration).
+7. **Desmontar:**
+   ```bash
+   <pg18>/bin/pg_ctl -D <pasta_temporaria>/pgdata18 -m fast stop
+   ```
+   Depois, apague `<pasta_temporaria>/pgdata18`, `catalogo.txt` e `restauracao.log` (os logs podem conter nomes de objetos e dados).
+
+**Aprovação:** restauração sem erro nas tabelas da aplicação, contagens coerentes e SHA-256 registrado.
+
+---
+
+## 2B. Conferir o snapshot Neon (somente consulta, pelo console)
+No console do Neon, projeto de produção → **Backup & Restore** (ou Snapshots), conferir:
+
+| Campo | Esperado |
+|---|---|
+| Nome | `emorador-pre-b223-20261202` |
+| Branch de origem | production |
+| Criado em | 02/12/2026 00:29:44 BRT |
+| Expiração | nunca |
+| Status | disponível (pronto) |
+| Tamanho | cerca de 45,27 MB |
+
+Conferir também, nas configurações do projeto, a **janela de PITR** (histórico de restauração): 6 horas.
+
+- **Nunca** use "restaurar" apontando para o branch de produção: isso substitui os dados atuais.
+- **Teste opcional e recomendado:** restaurar o snapshot num **branch novo** (ex.: `ensaio-b223`). Isso prova que o snapshot é utilizável e cria o ambiente de ensaio da etapa 10 sem tocar em produção. Esse branch tem custo e dados reais: proteja o acesso e apague-o depois da homologação.
+
+---
+
+## 3. Pré-checagem de produção (somente leitura) pelo DBeaver
+Arquivo: `precheck-producao-somente-leitura.sql`, com o hash conferido na etapa 1.
+
+1. **Conexão dedicada:**
+   - no DBeaver, clique com o botão direito na conexão de produção → **Copy**/**Paste**, e renomeie a cópia para **"NEON PROD (somente leitura)"**;
+   - use **o mesmo usuário que vai aplicar a migration**, porque a seção 8 mede as permissões dele;
+   - em **Edit Connection → General**, marque **"Read-only connection"**;
+   - na barra de ferramentas, deixe o modo de transação em **Auto-commit**. O script abre a própria transação com `BEGIN; SET TRANSACTION READ ONLY;`, que precisa ser o primeiro comando dela.
+2. **Preferências** (Window → Preferences → Editors → SQL Editor → SQL Processing):
+   - "Blank line is statement delimiter" = **Never**;
+   - "Error handling" = parar a execução;
+   - em **Parameters**, desmarque "Enable parameters processing" (o SQL só usa `::tipo` e `:=`).
+3. **Abrir o arquivo:** File → Open File → `precheck-producao-somente-leitura.sql`. Associe o editor à conexão **"NEON PROD (somente leitura)"**.
+4. **Ajuste:** na seção 8.4, troque `'app_emorador'` pelo nome real do role da aplicação, se for outro.
+5. **Executar:** **Execute SQL Script** (Alt+X). Cada SELECT abre uma aba de resultado, numerada como as seções.
+6. **Conferir:**
+   - seção 1: `transacao_somente_leitura = on`;
+   - a última instrução executada (aba Output ou log) foi `ROLLBACK`.
+7. **Exportar:** em cada aba, Export Data → CSV (ou Ctrl+A e copiar). Guarde com data e hora. Os resultados não contêm valores de credencial, só contagens, ids, provider, ambiente, flags e nomes de objetos.
+8. Envie os resultados para análise (veja o **Anexo A**). **Nenhuma etapa seguinte começa antes da análise.**
+
+---
+
+## 4. Critérios de aprovação e interrupção da pré-checagem
+Resumo na seção 10 (última aba) e nas seções de detalhe.
+
+**SIGA** (todos obrigatórios):
+
+| Verificação | Esperado |
+|---|---|
+| `versao_ok` | true (`server_version_num` ≥ 110000) |
+| `eh_dono_ou_membro` | true (exigido por ALTER TABLE, COMMENT e CREATE TRIGGER) |
+| `schema_create` | true (criação da função) |
+| `banco_temp` | true (a verificação usa tabela temporária) |
+| `auditoria_existe` | true |
+| `replication_role_origin` | true |
+| `colunas_b22_existentes` | 0 |
+| `checks_conflitantes` | 0 |
+| `triggers_existentes` | 0 (ou conhecidos e analisados antes) |
+| `ativo_nulo` | 0 |
+| Seção 2.1 | `client_id`, `client_secret_cifrado` e `ativo` com `is_nullable = NO` |
+| Seções 3.2 e 3.6 | sem linhas |
+| Seções 9.3 e 9.4 | sem locks de outras sessões na tabela; sem transação aberta há mais de 1 min |
+
+**PARE** (não executar a migration) se:
+- qualquer item SIGA falhar;
+- alguma consulta der erro;
+- a transação não estiver somente leitura;
+- houver objetos da B2.2 já existentes (colunas, CHECK, função ou trigger). Isso indica aplicação parcial anterior e exige análise.
+
+**DECISÃO registrada antes de seguir:**
+- `incompativeis_ativas` > 0 (seção 6.2 lista ids e motivos):
+  - depois da migration, qualquer UPDATE nessas linhas falha, inclusive o PUT de multa e juros;
+  - opções: aceitar e desativar ou revogar essas integrações depois do deploy, ou adiar.
+- `providers_invalidos` > 0: as linhas ativas entram no item anterior; as inativas não bloqueiam.
+- `residuos` > 0: não bloqueia a migration; é tratado na etapa 9.
+
+**Bloqueiam só a etapa 9 (resíduos), não a migration:**
+- `triggers_auditoria` > 0;
+- `regras` > 0;
+- `auditoria_insert` diferente de true (seção 8.2).
+
+---
+
+## 5. Executar a migration pelo DBeaver (exige autorização expressa)
+**Pré-requisitos:**
+- etapas 1 a 4 aprovadas, com a análise dos resultados concluída;
+- snapshot confirmado (etapa 2B);
+- janela combinada;
+- nenhum deploy em andamento;
+- `BANKING_INTEGRATIONS_ENABLED` desligado.
+
+1. Abra `20261202000001-b2-2-eliminacao-credenciais.sql` (hash conferido na etapa 1).
+2. **Conexão:** a conexão de produção **gravável** (não a read-only), com o mesmo usuário, em **Auto-commit**.
+3. **Execute somente a seção 2, o bloco `DO`:**
+   - selecione da linha `DO $up$` (linha 85) até a linha `$up$;` (linha 249), inclusive;
+   - **não** inclua as linhas `BEGIN;`, `SET LOCAL …` nem `COMMIT;` (82–84 e 250);
+   - execute a seleção como um único comando: **Ctrl+Enter** (Execute SQL Statement).
+
+   O bloco `DO` é atômico: aplica e verifica numa única execução. Se falhar, nada é aplicado e não sobra transação aberta.
+   > Não execute o arquivo inteiro (Alt+X).
+   > Se o DBeaver abrir a janela "Bind parameters", **cancele** e confira que o processamento de parâmetros está desativado (etapa 3, item 2).
+4. **Resultado esperado:**
+   - sucesso sem erro;
+   - na aba **Output** (Ctrl+Shift+O, "Show server output"), o NOTICE `B2.2 verificação: OK (colunas, CHECK, função e trigger conferem).`
+5. **Se der erro:**
+   - nada foi aplicado; copie a mensagem completa e **pare**, sem repetir às cegas;
+   - `55P03` (lock): outra sessão segurava a tabela. Confira as seções 9.3 e 9.4 da pré-checagem e tente de novo mais tarde;
+   - mensagem `B2.2 verificação: …`: o banco tem algo diferente do esperado. Envie para análise.
+
+---
+
+## 6. Verificações posteriores à migration
+1. **Verificação avulsa** (seção 3 do arquivo, linhas 258–371):
+   - selecione as linhas entre `[BLOCO:verificacao]` e `[FIM:verificacao]`;
+   - descomente com Ctrl+/. A verificação tolera diferenças de espaço;
+   - execute o bloco `DO $v$ … $v$;` com Ctrl+Enter. Esperado: NOTICE `B2.2 verificação: OK …`;
+   - não salve o arquivo com as linhas descomentadas.
+2. **Reexecutar a pré-checagem** (etapa 3). Esperado:
+   - `colunas_b22_existentes = 4`, `checks_conflitantes = 1` (o próprio CHECK), `triggers_existentes = 1`;
+   - seção 3.1: `ck_fin_integracao_ativa_credenciais` com `convalidated = false` e comentário `b2.2.3`;
+   - seção 2.1: `client_id` e `client_secret_cifrado` agora com `is_nullable = YES`;
+   - **seções 4.1 a 4.3 idênticas às da pré-checagem anterior** (nenhum dado alterado);
+   - seção 6.2: as mesmas linhas de antes.
+3. **Gerações iniciais.** Esperado: uma única linha, `geracao = 1`.
+   ```sql
+   SELECT credenciais_geracao AS geracao, count(*) FROM "condominio-bh".tb_fin_integracao_bancaria GROUP BY 1;
+   ```
+4. **Reconciliação do SequelizeMeta** (seção 6, linhas 408–422): descomente o bloco `DO`, execute com Ctrl+Enter e anote o NOTICE (registrado ou inexistente).
+5. **Smoke do backend atual (`95e7c7f`)** com o schema novo:
+   - login;
+   - tela de integrações (listagem 200, sem campos novos);
+   - telas financeiras e boletos já emitidos;
+   - **não** executar DELETE de integração nesta fase.
+6. **Logs da Vercel por 15 a 30 minutos:** nenhum erro com SQLSTATE `23514`, `23502` ou `42703`.
+
+**Aprovação:** itens 1 a 6 conformes. Divergência → etapa 8.
+
+---
+
+## 7. Deploy do backend e do frontend (exige autorização expressa)
+**Pré-requisitos:** etapa 6 aprovada e autorização para merge, push e deploy.
+
+1. **Variáveis na Vercel** (projeto do backend → Settings → Environment Variables → Production), conferindo só a presença, sem exibir valores:
+   - `BANKING_INTEGRATIONS_ENABLED`: ausente ou diferente de `true`;
+   - `INTEGRATION_ENCRYPTION_KEY`: presente, inalterada;
+   - a B2.2 **não exige** variável nova.
+2. **Branch de produção:** confirme em Settings → Git → Production Branch que é `main`.
+3. **Regressão local no HEAD da branch:**
+   ```bash
+   npx jest
+   TEST_PG_URL="<url do PostgreSQL local de teste>" npx jest --runInBand tests/pg
+   ```
+   Referência: 993 e 303 aprovados. Nunca aponte `TEST_PG_URL` para o Neon.
+4. **Publicar:**
+   ```bash
+   git checkout main
+   git merge --ff-only security/banking-b2-2     # sem commit de merge
+   git diff --quiet 6913bfe HEAD -- src scripts && echo "código = 6913bfe"
+   git push origin main
+   ```
+   Se a produção for publicada manualmente pela CLI, use `vercel --prod` a partir desse commit.
+5. **Na Vercel:** o deployment de produção mostra o commit publicado com status Ready. Anote o id do deployment anterior (`95e7c7f`), para um eventual rollback.
+6. **Frontend F2.2 (`e328de9a`):** publique o pacote preparado na VPS **depois** que o backend B2.2.3 estiver no ar e validado no item 7. Isso segue o procedimento do frontend e exige autorização própria.
+7. **Smoke em produção** (com o interruptor desligado):
+   - `GET /api/condominio/financeiro/integracao-bancaria` → 200 com `operacoes_bancarias_habilitadas: false`, sem campos `credenciais_*` nem `access_token_*`;
+   - conectar (Inter, Itaú e Bradesco), testar, saldo e extrato → 503 `BANKING_DISABLED`;
+   - login, telas financeiras e boletos existentes funcionando;
+   - logs sem erros novos por 30 minutos.
+   - **O DELETE não é testado em produção** sem decisão explícita: ele elimina credenciais reais. Veja a etapa 10.
+
+---
+
+## 8. Rollback por etapa
+
+| Etapa | Situação | Ação |
+|---|---|---|
+| 1–4 | qualquer | nada a desfazer (nada foi alterado) |
+| 5 | migration falhou | nada a desfazer: o bloco `DO` é atômico. Confirmar pela pré-checagem (`colunas_b22_existentes = 0`) |
+| 5–6 | migration aplicada, mas há problema | **não reverter o schema**: ele é compatível com o `95e7c7f`, e o `down` da migration é deliberadamente não destrutivo. Corrigir para a frente. O snapshot só deve ser usado em desastre (abaixo) |
+| 7 | problema no backend novo | Vercel → Deployments → deployment do **`95e7c7f`** → *Instant Rollback* / *Promote to Production*. Compatível com o banco migrado. Depois, alinhar o git com um `git revert` dos commits num novo commit em `main` (**sem** force push) |
+| 7 | problema no frontend novo | voltar o pacote anterior do frontend na VPS. O backend B2.2.3 mantém o contrato compatível; os códigos novos que o frontend antigo não mapeia caem na mensagem genérica do proxy |
+| 7 | revogações já feitas pelo backend novo | não voltam, por desenho (credenciais eliminadas). O `95e7c7f` funciona com linhas revogadas (não aparecem na listagem) |
+| 9 | erro durante a eliminação de resíduos | `ROLLBACK` (o bloco aborta tudo em qualquer divergência) |
+| 9 | depois do COMMIT | irreversível, por desenho |
+
+**Regras:**
+- O rollback do backend é **só** para o deployment do `95e7c7f`. **Nunca** para versões anteriores à B2.1 sem análise específica de contenção. A auditoria dos deployments antigos da Vercel continua pendente.
+- **Restaurar o snapshot é só para desastre** (ex.: corrupção), e é uma decisão separada:
+  - restaurar o snapshot `emorador-pre-b223-20261202` num **branch novo** do Neon, validar e só então trocar a conexão;
+  - perdem-se **todas** as escritas posteriores a 00:29:44 de 02/12/2026;
+  - credenciais eliminadas depois disso voltariam a existir;
+  - o PITR cobre só 6 horas.
+
+---
+
+## 9. Credenciais residuais: inventário e eliminação (janela e autorização separadas)
+Pré-requisitos: migration aplicada e verificada (etapa 6). Arquivo: `20261202000002-b2-2-credenciais-residuais.sql` (hash conferido).
+
+**A. Inventário (somente leitura):**
+1. Conexão read-only.
+2. Execute a consulta da seção 1 (linha 47) e o bloco `[BLOCO:manifesto]` (linhas 61–72). Exporte o resultado.
+3. O manifesto tem o formato `(id,geracao,'versao','sinais'),…`. Não contém valores nem hashes de credencial.
+4. Revise os ids, providers e bits de presença, e **decida formalmente** quais eliminar. O manifesto é aceito inteiro ou refeito.
+5. Recomendação: revogar ou trocar também as credenciais desses ids no portal de cada banco (a eliminação no e-Morador não as invalida no banco).
+
+**B. Condições** (logo antes da eliminação):
+- verificação avulsa da migration (etapa 6, item 1) com NOTICE OK;
+- pré-checagem com `replication_role_origin = true`, `triggers_auditoria = 0` e `regras = 0`.
+
+**C. Eliminação:**
+1. Conexão **gravável** em **Auto-commit**, com as preferências da etapa 3.
+2. Copie o bloco `[BLOCO:eliminacao]` (linhas 83–286) para um editor novo e descomente-o (Ctrl+/).
+3. Substitua `/*MANIFESTO*/` pelo texto **exato** do manifesto aprovado.
+4. Execute o script inteiro (Alt+X), de `BEGIN;` a `COMMIT;`.
+5. Esperado: NOTICE `Credenciais residuais eliminadas, auditadas e conferidas: N linha(s).`, com N igual ao número de itens do manifesto.
+6. **Qualquer erro:** execute `ROLLBACK;` imediatamente. Nada foi alterado.
+   - `Manifesto divergente`: algo mudou depois do inventário (inclusive só `ultimo_erro` ou a expiração do token). Refaça o inventário e a decisão.
+   - `Efeito colateral possível`: há trigger, regra ou modo de replicação inesperado. Analise antes de qualquer nova tentativa.
+   - `Estado final divergente`: algo alterou o resultado dentro da transação. Investigue.
+   - `55P03`: tabela em uso. Tente de novo em outro momento.
+7. Durante a eliminação (milissegundos), gravações na tabela esperam o COMMIT.
+
+**D. Verificação:**
+- bloco `[BLOCO:verificacao]` (linhas 292–298) → `residuos = 0`;
+- `SELECT count(*) FROM "condominio-bh".tb_auditoria_seguranca WHERE acao = 'integracao_credenciais_residuais_eliminadas' AND created_at > now() - interval '1 hour';` → N;
+- pré-checagem → `residuos = 0`.
+
+**Alternativa** ao DBeaver: o script `scripts/seguranca/b2-2-credenciais-residuais.js` faz o mesmo processo (inventário com manifesto assinado, depois `--eliminar` com frase de confirmação e host). Ele exige variáveis de conexão de produção na máquina que o executa, por isso o DBeaver é o caminho recomendado.
+
+---
+
+## 10. Checklist de homologação integrada com o frontend (F2.2, `e328de9a`)
+**Onde:** o DELETE elimina credenciais reais e o par certificado/chave do Itaú só é validado com o interruptor ligado. Por isso, a homologação deve rodar num **ambiente de ensaio**:
+- o branch Neon restaurado do snapshot (etapa 2B), com a migration da etapa 5 aplicada nele (serve também de **ensaio da migration**);
+- um Preview da Vercel do backend B2.2.3 apontando para esse branch;
+- o frontend F2.2 de homologação apontando para esse Preview;
+- dados de teste e credenciais fictícias.
+
+Em produção, valide só os itens marcados com (P).
+
+- [ ] (P) Listagem: integrações ativas, `situacao` correta, `operacoes_bancarias_habilitadas: false`, botão **Conectar oculto**.
+- [ ] (P) Conectar, testar, saldo e extrato com o interruptor desligado: mensagem do 503 `BANKING_DISABLED` exibida.
+- [ ] Desativar: texto de confirmação **aprovado na F2.2** (neutro, sem prometer eliminação imediata); pedido de `senha_atual`.
+- [ ] Desativar, senha correta: 200 com `codigo: BANKING_CREDENTIALS_REVOKED` e `credenciais_eliminadas: true`; mensagem do proxy conforme a F2.2 (não diz que as credenciais "permanecem armazenadas"); a integração some da listagem.
+- [ ] Desativar de novo (idempotente): 200 com a mesma mensagem.
+- [ ] Senha ausente ou errada: 422 com a mensagem correta. Cinco erros: 429 com o tempo de espera (`Retry-After`).
+- [ ] Id de outro condomínio: 404 "Integração não encontrada."
+- [ ] 409 `BANKING_OPERACAO_EM_ANDAMENTO` e 503 `BANKING_REVOCATION_UNAVAILABLE`: mensagens fixas mapeadas no proxy.
+- [ ] Reconectar depois de revogar: exige todas as credenciais de novo (no ensaio, com o interruptor ligado e credenciais fictícias de sandbox).
+- [ ] Itaú: só certificado ou só chave → 422 "Envie o certificado e a chave privada juntos, ou nenhum dos dois." (no ensaio, com o interruptor ligado); a UI exige os dois juntos.
+- [ ] (P) `status_conexao` `revogada` nunca exibido; integração revogada não aparece.
+- [ ] (P) Nenhuma credencial, token, id externo ou texto bruto do banco em telas, respostas do proxy ou logs do PHP.
+- [ ] (P) Boletos e cobranças já emitidos continuam consultáveis (histórico preservado).
+- [ ] Pendências F2.2 de `contrato-api-bancaria-b2-2-3.md`, seção 6, todas concluídas no `e328de9a`.
+
+---
+
+## Anexo A: resultados da pré-checagem para análise
+Envie, em texto ou CSV, **todas** as abas, na numeração do arquivo:
+
+| Seção | Conteúdo | Observação |
+|---|---|---|
+| 1 | versão, banco, usuário, somente leitura | o nome do usuário pode ser substituído por `<usuario>` |
+| 2.1–2.3 | colunas, colunas B2.2, tamanho, RLS | — |
+| 3.1–3.7c | constraints, FKs, índices, triggers, função, triggers e regras da auditoria, `session_replication_role`, dependências | — |
+| 4.1–4.3 | distribuição por ativo, provider, ambiente e status | — |
+| 5 | providers inválidos (ids) | — |
+| 6.1–6.2 | incompatíveis com o CHECK (ids e motivos) | — |
+| 7.1–7.2 | resíduos (ids e flags de presença) | sem valores |
+| 8.1–8.4 | permissões e privilégios | nomes de roles podem ser substituídos por apelidos consistentes |
+| 9.1–9.4 | premissas, histórico financeiro, locks, transações longas | o `application_name` pode ser omitido |
+| 10 | resumo (uma linha) | **obrigatório** |
+
+Nenhuma dessas consultas retorna credenciais, tokens, certificados ou `ultimo_erro`. Não envie o backup nem o arquivo de log da restauração.
+
+---
+
+## Registro da janela (preencher)
+| Etapa | Responsável | Início | Fim | Resultado | Evidência |
+|---|---|---|---|---|---|
+| 1 Repositório | | | | | |
+| 2 Backup | | | | | |
+| 2B Snapshot | | | | | |
+| 3–4 Pré-checagem | | | | | |
+| 5 Migration | | | | | |
+| 6 Pós-migration | | | | | |
+| 7 Deploy | | | | | |
+| 9 Resíduos | | | | | |
+| 10 Homologação | | | | | |
