@@ -671,7 +671,7 @@ SELECT to_regclass('public."SequelizeMeta"') IS NOT NULL          AS em_public,
        current_setting('search_path')                             AS search_path;
 ```
 
-Estado atual de produção: **schema B2.2.3 aplicado**, backend `95e7c7f` (compatível), interruptor bancário **desligado** e resíduo id 2 **preservado** (eliminação não autorizada).
+Estado de produção logo depois da migration: **schema B2.2.3 aplicado**, backend `95e7c7f` (compatível), interruptor bancário **desligado** e resíduo id 2 **preservado** (eliminação não autorizada). O estado depois do deploy está em E.3.
 
 ### E.2 Portão do deploy do backend (todos obrigatórios)
 | # | Item | Situação |
@@ -682,7 +682,7 @@ Estado atual de produção: **schema B2.2.3 aplicado**, backend `95e7c7f` (compa
 | 4 | Logs da Vercel por pelo menos 30 min depois da migration: nenhum erro com SQLSTATE `23514`, `23502` ou `42703` e nenhum 500 novo | **exceção aceita** pelo operador: requisições financeiras HTTP 200; há um HTTP 500 na foto do usuário, problema de arquitetura conhecido, fora do escopo da B2.2.3 e a tratar depois. Os detalhes desse 500 **não foram analisados** (risco aceito). A B2.2 (`95e7c7f..6913bfe`) não altera código de foto ou avatar |
 | 5 | Vercel, sem exibir valores: `BANKING_INTEGRATIONS_ENABLED` ausente ou diferente de `true`; `INTEGRATION_ENCRYPTION_KEY` presente; nenhuma variável nova | **conforme**: `BANKING_INTEGRATIONS_ENABLED` inexistente; `INTEGRATION_ENCRYPTION_KEY` presente em Production, sem alteração. Ausente = desligado: `habilitado()` em `src/integrations/shared/bankingGuard.js` só aceita o valor exato `'true'` (coberto em `tests/bankingGuard.test.js`) |
 | 6 | Vercel: Production Branch = `main`; id do deployment atual (`95e7c7f`) anotado para o rollback | deployment atual `95e7c7f`, branch `main`, Ready (rollback); Production Branch = `main` **conforme** (conferido pelo operador no painel, Settings → Git) |
-| 7 | `git fetch origin` e `git log --oneline HEAD..origin/main` vazio (main remota não andou) | **conforme** em 02/12/2026 14:40: `origin/main` = `main` = `95e7c7f`, ancestral do HEAD (fast-forward possível). **Repetir imediatamente antes do E.3.** |
+| 7 | `git fetch origin` e `git log --oneline HEAD..origin/main` vazio (main remota não andou) | **conforme** em 02/12/2026 14:40: `origin/main` = `main` = `95e7c7f`, ancestral do HEAD (fast-forward possível). Repetido imediatamente antes do E.3, às 14:54: sem avanço, **conforme**. |
 | 8 | Regressão local no HEAD da branch: **998 aprovados** (`npx jest`) e **303 aprovados** (`tests/pg`, PostgreSQL local), 0 falhas | **conforme** (executado em 02/12/2026 no `3d9093e` e reexecutado no `4cefbcf` depois da recuperação abaixo; o código é idêntico ao `6913bfe`) |
 | 9 | Autorização expressa para merge, push e deploy | **recebida** em 02/12/2026 (merge fast-forward, push para `main` e deploy do backend; sem frontend, sem etapa 9, sem reativação bancária) |
 
@@ -706,12 +706,40 @@ git push origin main
 ```
 Na Vercel: confirme o deployment de produção **Ready** no commit do HEAD publicado. Se a produção for publicada manualmente, use `vercel --prod` a partir desse commit.
 
+#### Resultado da publicação (02/12/2026)
+| Item | Resultado |
+|---|---|
+| Pré-publicação (14:54) | `origin/main` = `main` = `95e7c7f` sem avanço; fast-forward possível; `npx jest` 998 aprovados; árvore limpa |
+| Fast-forward | `main` `95e7c7f..5526a03` (12 commits); `src` e `scripts` = `6913bfe` |
+| Push | feito pelo **operador**. O push desta estação travou sem enviar nada, porque o `credential.helper` vazio no gitconfig do usuário anula o gerenciador de credenciais. O processo foi encerrado e o remoto conferido inalterado antes do push do operador |
+| `origin/main` (15:14, `git ls-remote` e `git fetch`) | `5526a03947039a042b3cfeadbfb6947bb3254f5c` = `main` local; código = `6913bfe` |
+| Vercel (operador) | deployment do `5526a03`, branch `main`, ambiente **Production**, status **Ready** |
+| Rollback disponível | deployment do `95e7c7f` (E.5) |
+| Fora desta publicação | frontend F2.2, etapa 9 (resíduos), novas migrations, `BANKING_INTEGRATIONS_ENABLED` |
+
+Estado atual de produção: backend **`5526a03`** (B2.2.3), schema B2.2.3, interruptor bancário **desligado**
+(`BANKING_INTEGRATIONS_ENABLED` inexistente) e resíduo id 2 **preservado**.
+
 ### E.4 Smoke pós-deploy (interruptor desligado)
-- [ ] Login e telas financeiras normais.
-- [ ] GET de integrações: 200 com `operacoes_bancarias_habilitadas: false`, `situacao` `inativa`, sem campos `credenciais_*` nem `access_token_*`; Conectar oculto.
-- [ ] Conectar (Inter, Itaú e Bradesco), testar, saldo e extrato: 503 `BANKING_DISABLED`.
-- [ ] `pos-migration-somente-leitura.sql`: continua `migracao_aprovada = true` (o deploy não altera dados).
-- [ ] Logs da Vercel por 30 minutos sem erros novos.
+Sondagem HTTP não destrutiva (02/12/2026 15:14, só GET, sem credenciais, sem POST/DELETE e sem acesso ao banco):
+
+| Rota | Resposta |
+|---|---|
+| `GET /api/condominio/financeiro/integracao-bancaria` | 403 `Forbidden` (≈0,36 s) |
+| `GET …/integracao-bancaria/2/saldo` | 403 `Forbidden` (≈0,26 s) |
+| `GET …/integracao-bancaria/2/extrato` | 403 `Forbidden` (≈0,28 s) |
+| `GET /api/rota-inexistente-smoke` | 403 `Forbidden` (≈0,25 s) |
+
+Todas vieram com `server: Vercel` e `x-vercel-mitigated: deny`, ou seja, o **Firewall da Vercel** barra o
+acesso direto desta estação antes da função, como já fazia antes do deploy. A sondagem prova só que a
+borda está no ar e que o firewall está ativo. **Não** prova o comportamento do backend, e o firewall não foi
+contornado. A validação funcional fica com os itens abaixo, pelo frontend/proxy autorizado.
+
+- [ ] Login e telas financeiras normais. (operador)
+- [ ] GET de integrações: 200 com `operacoes_bancarias_habilitadas: false`, `situacao` `inativa`, sem campos `credenciais_*` nem `access_token_*`; Conectar oculto. (operador)
+- [ ] Conectar (Inter, Itaú e Bradesco), testar, saldo e extrato: 503 `BANKING_DISABLED`. (operador)
+- [ ] `pos-migration-somente-leitura.sql`: continua `migracao_aprovada = true` (o deploy não altera dados). (operador)
+- [ ] Logs da Vercel por 30 minutos sem erros novos (o 500 conhecido da foto do usuário é exceção, E.2-4). (operador)
 - [ ] **Não** testar desativação (DELETE) em produção: ela elimina credenciais.
 
 ### E.5 Rollback do deploy
@@ -735,6 +763,6 @@ Na Vercel: confirme o deployment de produção **Ready** no commit do HEAD publi
 | 3–4 Pré-checagem e portão | operador | 02/12 11:24 | 02/12 11:57 | aprovado (Anexos C e D) | seção 10, G1–G5 |
 | 5 Migration | operador | 02/12 | 02/12 | sucesso; verificação embutida OK | Anexo E.1 |
 | 6 Pós-migration | operador | 02/12 | 02/12 | `migracao_aprovada = true`; SequelizeMeta reconciliado | Anexo E.1 |
-| 7 Deploy | | | | | |
+| 7 Deploy | operador | 02/12 14:54 | 02/12 | `5526a03` Ready em Production; smoke E.4 pendente (operador) | E.3, E.4 |
 | 9 Resíduos | | | | | |
 | 10 Homologação | | | | | |
