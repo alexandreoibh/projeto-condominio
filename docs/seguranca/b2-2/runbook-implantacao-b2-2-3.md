@@ -15,7 +15,8 @@
 1. Conferir o repositório (etapa 1).
 2. Validar o backup (etapa 2) e o snapshot (etapa 2B).
 3. Pré-checagem somente leitura e análise dos resultados (etapas 3 e 4).
-4. **Migration** (etapa 5). O backend `95e7c7f` continua no ar e é compatível.
+4. **Ensaio da migration numa branch temporária do Neon** (etapa 4B). Sem backend e sem APIs bancárias.
+5. **Migration em produção** (etapa 5). O backend `95e7c7f` continua no ar e é compatível.
 5. Verificações pós-migration (etapa 6).
 6. **Deploy do backend** (etapa 7) e publicação do frontend F2.2.
 7. Smoke tests e homologação (etapas 7 e 10).
@@ -208,6 +209,87 @@ Resumo na seção 10 (última aba) e nas seções de detalhe.
 - `triggers_auditoria` > 0;
 - `regras` > 0;
 - `auditoria_insert` diferente de true (seção 8.2).
+
+---
+
+## 4B. Ensaio da migration numa branch temporária do Neon
+**Objetivo:** executar a migration exatamente como será feita em produção, sobre uma cópia dos dados de produção de agora, e medir o resultado.
+- **Escopo:** só banco de dados. Nenhum backend é conectado à branch, então não há comunicação com APIs bancárias.
+- **Riscos:** a branch contém dados reais (incluindo credenciais cifradas). Restrinja o acesso e apague-a ao final.
+
+**1. Criar a branch** (console Neon → projeto → Branches → **Create branch**):
+- nome `ensaio-b223`;
+- parent `production`;
+- ponto: **Current point in time**, para refletir o estado da pré-checagem;
+- com compute (read-write);
+- se a opção de expiração automática existir, defina 24 h.
+
+Anote o **endpoint** da branch (ex.: `ep-…`) mostrado em Connection Details com a branch `ensaio-b223` selecionada. Ele precisa ser diferente do endpoint de produção.
+
+**2. Conexão DBeaver exclusiva:**
+- nova conexão **"NEON ENSAIO b223"** com o host do endpoint da branch (credenciais da branch, que o console mostra);
+- em General → Connection type: **Test** (cor verde). Recomendado: deixe a conexão de produção como **Production** (vermelha), com confirmação de execução;
+- **antes de qualquer comando**, confira em Edit Connection → Main que o host é o endpoint `ensaio-b223`, e não o de produção. **PARE** se houver dúvida.
+- Preferências iguais às da etapa 3: blank line = Never, parar em erro, parâmetros desativados.
+
+**3. Linha de base na branch:** execute a pré-checagem (Alt+X). A seção 10 deve ser **idêntica** à de produção. Se divergir, **PARE**: a branch não é cópia fiel.
+
+**4. Migration** (igual à etapa 5, só que na conexão de ensaio):
+- abra `20261202000001-b2-2-eliminacao-credenciais.sql` (hash conferido);
+- selecione de `DO $up$` (linha 85) até `$up$;` (linha 249) e execute com **Ctrl+Enter**;
+- registre a **duração** (painel de estatísticas) e o NOTICE `B2.2 verificação: OK …` na aba Output.
+
+**5. Verificação avulsa:** seção 3 do arquivo (linhas 258–371). Descomente numa aba nova, execute o `DO $v$ … $v$;` com Ctrl+Enter e confirme o NOTICE OK.
+
+**6. Idempotência:** execute de novo **o mesmo** bloco `DO $up$` (passo 4). O esperado é o NOTICE OK, sem erro.
+
+**7. Pré-checagem depois da migration.** Esperado:
+- seção 10: `colunas_b22_existentes = 4`, `checks_conflitantes = 1`, `triggers_existentes = 1`, `incompativeis_ativas = 0`, `residuos = 1`;
+- seções 4.1 a 4.3 e 9.2 **iguais** às do passo 3 (nenhum dado alterado);
+- seção 3.1: `ck_fin_integracao_ativa_credenciais` com `convalidated = false` e comentário `b2.2.3`.
+
+**8. Teste rápido do trigger, desfeito em seguida:**
+```sql
+BEGIN;
+SELECT id, credenciais_geracao FROM "condominio-bh".tb_fin_integracao_bancaria;   -- esperado: geração 1
+UPDATE "condominio-bh".tb_fin_integracao_bancaria SET multa_percentual = multa_percentual;  -- campo não sensível
+SELECT id, credenciais_geracao FROM "condominio-bh".tb_fin_integracao_bancaria;   -- esperado: continua 1
+UPDATE "condominio-bh".tb_fin_integracao_bancaria SET ambiente = ambiente || '';  -- não muda o valor
+SELECT id, credenciais_geracao FROM "condominio-bh".tb_fin_integracao_bancaria;   -- esperado: continua 1
+ROLLBACK;
+```
+Execute como script (Alt+X) na conexão de ensaio. Nada é gravado (termina em ROLLBACK).
+
+**9. SequelizeMeta:** execute o bloco da seção 6 do arquivo (linhas 408–422) na branch e anote o NOTICE (tabela existente ou não). Isso antecipa o que acontecerá em produção.
+
+**10. Encerramento:**
+- registre as evidências na tabela abaixo;
+- **apague a branch** `ensaio-b223` no console (Branches → … → Delete);
+- remova a conexão "NEON ENSAIO b223" do DBeaver.
+
+O ensaio integrado com backend e frontend (etapa 10) usa outra branch, criada na hora e com autorização própria.
+
+**Critérios do ensaio:**
+- **SIGA** (todos obrigatórios): passos 3 a 7 conforme o esperado; duração da migration de poucos segundos; nenhum erro.
+- **PARE:**
+  - qualquer erro ou NOTICE diferente de OK;
+  - seção 10 da branch diferente da de produção antes da migration;
+  - contagens alteradas pela migration;
+  - segunda execução com erro.
+
+| Evidência do ensaio | Valor |
+|---|---|
+| Endpoint da branch diferente do de produção (sim/não) | |
+| Seção 10 antes (15 valores) = produção | |
+| Duração da migration | |
+| NOTICE da migration | |
+| NOTICE da verificação avulsa | |
+| Segunda execução (idempotência) | |
+| Seção 10 depois (15 valores) | |
+| Seções 4.x e 9.2 iguais antes e depois | |
+| Teste do trigger (gerações) | |
+| NOTICE do SequelizeMeta | |
+| Branch apagada (data e hora) | |
 
 ---
 
@@ -454,6 +536,34 @@ Na pré-checagem de produção, **as permissões (seção 8) são as que valem**
 - [x] Índices e constraints validados (`amcheck`).
 - [x] Cópia completa de referência: snapshot Neon.
 - [ ] Backup externo completo, com `public`: **pendente (backlog)**. Aceito como limitação pelo responsável pela implantação.
+
+---
+
+## Anexo C: pré-checagem de produção (02/12/2026, 11h24)
+Executada pelo operador no DBeaver, em conexão somente leitura, com o arquivo `precheck-producao-somente-leitura.sql` (SHA-256 `dce5aa124b7f2ba649204bebd0157fcfd5c5535bafac25f34cffe4d3f21e669a`).
+
+**Resultados informados pelo operador (resumo):**
+
+| Item | Informado | Linha de base do backup | Situação |
+|---|---|---|---|
+| Versão / usuário | PostgreSQL 18.7 / dono da tabela | 18.7 / dono da tabela | conforme |
+| Transação somente leitura | on | — | conforme |
+| Execução | 36 comandos, 0 registros alterados | — | conforme |
+| Seção 10 (15 indicadores) | "todos conforme o esperado" | — | **valores pendentes** |
+| Integrações | 1: Inter sandbox, inativa, `erro` | id 2, Inter sandbox, inativa, `erro` | conforme (id não informado) |
+| Resíduos | 1 registro | 1 (id 2) | conforme (id e flags não informados) |
+| Cobranças | 48, distribuição idêntica | 48 | conforme |
+| Providers inválidos / incompatíveis ativas | 0 / 0 | 0 / 0 | conforme |
+| Objetos da B2.2 | nenhum | nenhum | conforme |
+| Locks na tabela / transações longas | 0 / 0 | — | conforme no momento (repetir antes da migration em produção) |
+
+**Evidências indispensáveis ainda não apresentadas** (sem elas, os itens correspondentes não estão validados):
+1. **A linha completa da seção 10**, com os 15 valores: `versao_ok`, `eh_dono_ou_membro`, `schema_create`, `banco_temp`, `auditoria_existe`, `replication_role_origin`, `triggers_auditoria`, `regras`, `colunas_b22_existentes`, `checks_conflitantes`, `triggers_existentes`, `ativo_nulo`, `providers_invalidos`, `incompativeis_ativas` e `residuos`.
+2. **A seção 7.2** (uma linha): `id` (esperado 2), as seis flags de presença e `updated_at` (esperado igual ao do backup, 2026-11-25 11:47:54-03). Isso confirma que o resíduo é o mesmo e não mudou desde o backup.
+
+**Dispensáveis nesta fase** (já cobertas pela seção 10 ou relevantes só para etapas posteriores):
+- seções 2.1, 3.x e 9.1 (cobertas por `colunas_b22_existentes`, `checks_conflitantes` e `triggers_existentes`);
+- seções 8.2 e 8.4: exigidas **antes da etapa 9** (resíduos) e da etapa 7, não da migration.
 
 ---
 
